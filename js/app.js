@@ -180,18 +180,51 @@ function applyChrome() {
     state.globe.setInstant(displayedMs());
   }
   if (state.settingsGlobe) {
-    state.settingsGlobe.setTheme(theme);
-    state.settingsGlobe.setDayLight(state.settings.globeDay);
-    state.settingsGlobe.setInstant(displayedMs());
+    syncSettingsPreviewGlobe();
   }
+}
+
+const TIMEBAR_ICONS = [
+  { id: "plane", label: "Airplane" },
+  { id: "rocket", label: "Rocket" },
+  { id: "arrow1", label: "Arrow1" },
+  { id: "arrow2", label: "Arrow2" },
+  { id: "circle", label: "Circle" },
+  { id: "square", label: "Square" },
+  { id: "star", label: "Star" },
+  { id: "diamond", label: "Diamond" },
+  { id: "heart", label: "Heart" },
+];
+
+function normalizeTimeBarIcon(id) {
+  return TIMEBAR_ICONS.some((i) => i.id === id) ? id : "plane";
 }
 
 function planeSvg() {
   return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>`;
 }
 
-function hourSvg() {
-  return `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.4v5.1l3.2 1.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+function timeBarIconSvg(id) {
+  switch (normalizeTimeBarIcon(id)) {
+    case "rocket":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c2.8 2.2 4.2 5.6 4.2 9.4l2.3 2.4c.3.3.4.7.2 1.1l-.8 1.6c-.2.4-.7.6-1.1.4l-2.1-.9H9.3l-2.1.9c-.4.2-.9 0-1.1-.4l-.8-1.6c-.2-.4-.1-.8.2-1.1l2.3-2.4C7.8 7.6 9.2 4.2 12 2Zm0 5.4a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8ZM9.6 17.5h4.8c-.3 1.7-1.1 3.1-2.4 4.3-1.3-1.2-2.1-2.6-2.4-4.3Z"/></svg>`;
+    case "arrow1":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5.2 4.8 12.1l1.7 1.7L12 8.5l5.5 5.3 1.7-1.7L12 5.2Zm0 5.6-7.2 6.9 1.7 1.7 5.5-5.3 5.5 5.3 1.7-1.7-7.2-6.9Z"/></svg>`;
+    case "arrow2":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.2 5.4 10.6l1.7 1.7L12 7.6l4.9 4.7 1.7-1.7L12 4.2Zm0 15.6 6.6-6.4-1.7-1.7L12 16.4l-4.9-4.7-1.7 1.7 6.6 6.4Z"/></svg>`;
+    case "circle":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/></svg>`;
+    case "square":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1.8"/></svg>`;
+    case "star":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8 14.9 8.7l6.5.9-4.7 4.6 1.1 6.4L12 17.6l-5.8 3 1.1-6.4-4.7-4.6 6.5-.9L12 2.8Z"/></svg>`;
+    case "diamond":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8 18.2 12 12 21.2 5.8 12 12 2.8Z"/></svg>`;
+    case "heart":
+      return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4 4.7 13.5A4.9 4.9 0 0 1 11.7 6.6l.3.3.3-.3a4.9 4.9 0 0 1 7 6.9L12 20.4Z"/></svg>`;
+    default:
+      return planeSvg();
+  }
 }
 
 function sunSvg() {
@@ -222,21 +255,57 @@ function moonSvg(ms, lat) {
   return `<svg viewBox="0 0 24 24" aria-hidden="true" data-phase="${phase.toFixed(3)}" data-illum="${illumination.toFixed(3)}" data-south="${southern ? "1" : "0"}" data-phase-name="${name}"><circle class="moon-dark" cx="${cx}" cy="${cy}" r="${r}"/>${lit}</svg>`;
 }
 
+const TIMEBAR_MARK_STEP = 64;
+const timeBarAnim = {
+  offset: 0,
+  dragging: false,
+  dragBaseOffset: 0,
+  lastTs: 0,
+  lastIcon: null,
+  started: false,
+};
+
+function applyTimeBarTransform() {
+  const track = $("timebar-track");
+  if (!track) return;
+  let y = timeBarAnim.offset % TIMEBAR_MARK_STEP;
+  if (y > 0) y -= TIMEBAR_MARK_STEP;
+  track.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0)`;
+}
+
+function startTimeBarAnimation() {
+  if (timeBarAnim.started) return;
+  timeBarAnim.started = true;
+  const step = (ts) => {
+    if (!timeBarAnim.lastTs) timeBarAnim.lastTs = ts;
+    const dt = Math.min(0.1, (ts - timeBarAnim.lastTs) / 1000);
+    timeBarAnim.lastTs = ts;
+    if (state.settings.timeBar && !timeBarAnim.dragging) {
+      timeBarAnim.offset -= dt * 22;
+      applyTimeBarTransform();
+    }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
 function renderTimeBar() {
   const track = $("timebar-track");
-  const parts = zonedParts(displayedMs(), localZone());
+  if (!track) return;
+  const iconId = normalizeTimeBarIcon(state.settings.timeBarIcon);
+  if (timeBarAnim.lastIcon === iconId && track.childElementCount > 0) {
+    applyTimeBarTransform();
+    return;
+  }
+  timeBarAnim.lastIcon = iconId;
+  const svg = timeBarIconSvg(iconId);
   const marks = [];
-  const planeMode = state.settings.timeBarIcon !== "hour";
-  const step = planeMode ? 2 : 1;
-  for (let i = -6; i <= 6; i += step) {
-    const hour = (parts.hour + i + 24) % 24;
-    if (planeMode) {
-      marks.push(`<div class="timebar-mark">${planeSvg()}</div>`);
-    } else {
-      marks.push(`<div class="timebar-mark">${String(hour).padStart(2, "0")}</div>`);
-    }
+  for (let i = 0; i < 20; i += 1) {
+    marks.push(`<div class="timebar-mark">${svg}</div>`);
   }
   track.innerHTML = marks.join("");
+  applyTimeBarTransform();
+  startTimeBarAnimation();
 }
 
 function dstChip(ms, tz) {
@@ -689,10 +758,10 @@ function setLocalMinutes(totalMinutes) {
 }
 
 function globeDayCss(level) {
-  const scale = clampGlobeDay(level) / DEFAULT_GLOBE_DAY;
-  const r = Math.round(0.125 * scale * 255);
-  const g = Math.round(0.13 * scale * 255);
-  const b = Math.round(0.14 * scale * 255);
+  const v = clampGlobeDay(level);
+  const r = Math.min(255, Math.round(v * 255));
+  const g = Math.min(255, Math.round(v * 1.015 * 255));
+  const b = Math.min(255, Math.round(v * 1.04 * 255));
   return `rgb(${r}, ${g}, ${b})`;
 }
 
@@ -712,16 +781,26 @@ function applyGlobeDay(level) {
   if (slider) slider.value = String(Math.round(state.settings.globeDay * 1000));
   if (label) label.textContent = globeDayLabel(state.settings.globeDay);
   if (preview) preview.style.background = globeDayCss(state.settings.globeDay);
+  document.querySelectorAll("[data-globe-day]").forEach((btn) => {
+    const target = Number(btn.dataset.globeDay);
+    btn.classList.toggle("selected", Math.abs(state.settings.globeDay - target) < 0.005);
+  });
   save();
   applyChrome();
+  syncSettingsPreviewGlobe();
 }
 
 function syncSettingsPreviewGlobe() {
   if (!state.settingsGlobe) return;
   state.settingsGlobe.setTheme(state.settings.theme);
   state.settingsGlobe.setDayLight(state.settings.globeDay);
-  state.settingsGlobe.setInstant(displayedMs());
+  // Africa centred (lon ~20E -> rotY = -110 deg = -1.92 rad) with terminator running vertically through the middle of Africa.
+  state.settingsGlobe.rotX = 0.04;
+  state.settingsGlobe.rotY = -1.92;
+  state.settingsGlobe.applyRotation();
+  state.settingsGlobe.setSunLonLat(110, 0);
   state.settingsGlobe.resize();
+  state.settingsGlobe.renderNow();
 }
 
 function ensureSettingsPreviewGlobe() {
@@ -734,10 +813,8 @@ function ensureSettingsPreviewGlobe() {
   state.settingsGlobe = new GlobeView(canvas, {
     countries: state.countriesGeo,
     timezones: state.timezonesGeo,
+    interactive: false,
   });
-  state.settingsGlobe.rotX = 0.12;
-  state.settingsGlobe.rotY = 0.95;
-  state.settingsGlobe.applyRotation();
   syncSettingsPreviewGlobe();
 }
 
@@ -789,11 +866,12 @@ function renderSettings() {
       <div class="set-row"><span>Position</span>
         <select id="set-pos"><option value="right" ${s.timeBarPosition === "right" ? "selected" : ""}>Right</option><option value="left" ${s.timeBarPosition === "left" ? "selected" : ""}>Left</option></select>
       </div>
-      <div class="set-row"><span>Icon</span>
-        <div class="icon-picker" role="radiogroup" aria-label="Time bar icon">
-          <button type="button" class="icon-choice ${s.timeBarIcon !== "hour" ? "selected" : ""}" data-icon="plane" role="radio" aria-checked="${s.timeBarIcon !== "hour"}" aria-label="Airplane">${planeSvg()}</button>
-          <button type="button" class="icon-choice ${s.timeBarIcon === "hour" ? "selected" : ""}" data-icon="hour" role="radio" aria-checked="${s.timeBarIcon === "hour"}" aria-label="Hour">${hourSvg()}</button>
-        </div>
+      <div class="set-row"><span>Icon<small>Shown on the side time bar</small></span></div>
+      <div class="icon-picker" role="radiogroup" aria-label="Time bar icon">
+        ${TIMEBAR_ICONS.map((ic) => {
+          const active = normalizeTimeBarIcon(s.timeBarIcon) === ic.id;
+          return `<button type="button" class="icon-choice ${active ? "selected" : ""}" data-icon="${ic.id}" role="radio" aria-checked="${active}" aria-label="${ic.label}">${timeBarIconSvg(ic.id)}<span>${ic.label}</span></button>`;
+        }).join("")}
       </div>
       <div class="set-row"><span>Aeroplane colours<small>Same scheme on the time bar and here</small></span></div>
       <div class="plane-scheme-picker" role="radiogroup" aria-label="Aeroplane colours">
@@ -1103,10 +1181,16 @@ function bindTimeBar() {
     bar.setPointerCapture(e.pointerId);
     startY = e.clientY;
     startOffset = state.offsetHours;
+    timeBarAnim.dragging = true;
+    timeBarAnim.dragBaseOffset = timeBarAnim.offset;
+    bar.classList.add("dragging");
   });
   bar.addEventListener("pointermove", (e) => {
     if (!bar.hasPointerCapture(e.pointerId)) return;
-    const steps = Math.round((startY - e.clientY) / 28);
+    const dy = e.clientY - startY;
+    timeBarAnim.offset = timeBarAnim.dragBaseOffset + dy;
+    applyTimeBarTransform();
+    const steps = Math.round(-dy / 28);
     const next = startOffset + steps;
     if (next !== state.offsetHours) {
       state.offsetHours = next;
@@ -1114,6 +1198,12 @@ function bindTimeBar() {
       renderList();
     }
   });
+  const endDrag = () => {
+    timeBarAnim.dragging = false;
+    bar.classList.remove("dragging");
+  };
+  bar.addEventListener("pointerup", endDrag);
+  bar.addEventListener("pointercancel", endDrag);
 }
 
 function bindOverlapScrub() {
@@ -1218,7 +1308,7 @@ function bindPagerSwipe() {
   let x0 = null;
   let y0 = null;
   $("pager").addEventListener("touchstart", (e) => {
-    if (e.target.closest(".timebar, input, .sheet, .time-editor")) return;
+    if (e.target.closest(".timebar, input, .sheet, .time-editor, .globe-stage, #globe-canvas, .globe-slider-wrap, .zone-card")) return;
     x0 = e.touches[0].clientX;
     y0 = e.touches[0].clientY;
   }, { passive: true });
@@ -1320,6 +1410,11 @@ function bindUi() {
     }
     const swatch = e.target.closest("[data-color]");
     if (swatch) setTheme(swatch.dataset.color);
+    const globePreset = e.target.closest("[data-globe-day]");
+    if (globePreset) {
+      applyGlobeDay(Number(globePreset.dataset.globeDay));
+      showSettingsGlobePreview();
+    }
     const iconChoice = e.target.closest("[data-icon]");
     if (iconChoice) {
       state.settings.timeBarIcon = iconChoice.dataset.icon;
@@ -1338,34 +1433,27 @@ function bindUi() {
     }
   });
   let wheelDragging = false;
-  let globeDayPointer = false;
+  $("btn-preview-close")?.addEventListener("click", hideSettingsGlobePreview);
   $("settings-body").addEventListener("pointerdown", (e) => {
     const preset = e.target.closest("[data-globe-day]");
     if (preset) {
-      globeDayPointer = true;
       applyGlobeDay(Number(preset.dataset.globeDay));
       showSettingsGlobePreview();
-      preset.setPointerCapture?.(e.pointerId);
       return;
     }
     if (e.target.id === "set-globe-day" || e.target.closest("#set-globe-day")) {
-      globeDayPointer = true;
       showSettingsGlobePreview();
+      return;
     }
     const canvas = e.target.closest("#colour-wheel");
-    if (!canvas) return;
+    if (!canvas) {
+      if (!e.target.closest("#settings-globe-preview")) hideSettingsGlobePreview();
+      return;
+    }
     wheelDragging = true;
     canvas.setPointerCapture(e.pointerId);
     applyWheelPointer(canvas, e.clientX, e.clientY);
   });
-  const endGlobeDayPointer = () => {
-    if (!globeDayPointer) return;
-    globeDayPointer = false;
-    hideSettingsGlobePreview();
-    renderSettings();
-  };
-  window.addEventListener("pointerup", endGlobeDayPointer);
-  window.addEventListener("pointercancel", endGlobeDayPointer);
   $("settings-body").addEventListener("pointermove", (e) => {
     if (!wheelDragging) return;
     const canvas = $("colour-wheel");

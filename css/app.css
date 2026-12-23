@@ -306,6 +306,7 @@ body.night-bg .row.local.overlap-selected {
   background: var(--theme);
   z-index: 3;
   touch-action: none;
+  overflow: hidden;
 }
 body.plane-blue-on-white .timebar {
   background: #ffffff;
@@ -318,24 +319,30 @@ body.timebar-right .timebar { right: 0; }
 body.timebar-left .timebar { left: 0; }
 body.timebar-off .timebar { display: none; }
 .timebar-track {
-  height: 100%;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
   display: flex;
   flex-direction: column;
-  justify-content: space-around;
   align-items: center;
   color: white;
   font-size: 10px;
-  padding: 8px 0;
+  will-change: transform;
 }
 body.plane-blue-on-white .timebar-track { color: var(--theme); }
 .timebar-mark {
+  height: 64px;
+  flex: 0 0 64px;
   opacity: 0.95;
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
+  transition: opacity 0.12s ease;
 }
-.timebar-mark svg { width: 30px; height: 30px; fill: #ffffff; }
+.timebar.dragging .timebar-mark { opacity: 0.52; }
+.timebar-mark svg { width: 28px; height: 28px; fill: #ffffff; }
 body.plane-blue-on-white .timebar-mark svg { fill: var(--theme); }
 
 .toolbar {
@@ -567,40 +574,47 @@ body.night-bg .row-shell .row.night { background: transparent; }
 .set-row:last-child { border-bottom: 0; }
 .set-row small { display: block; color: var(--muted); font-size: 12px; }
 .icon-picker {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+  padding: 0 16px 12px;
 }
 .icon-choice {
-  width: 42px;
-  height: 42px;
   border: 1.5px solid var(--line);
   border-radius: 10px;
   background: #f4f6f8;
+  color: var(--theme);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 4px;
+  font-size: 11px;
+}
+.icon-choice span {
   color: #1c2430;
-  display: grid;
-  place-items: center;
-  padding: 0;
+  font-weight: 500;
 }
 .icon-choice svg {
   width: 24px;
   height: 24px;
   fill: currentColor;
 }
-.icon-choice[data-icon="hour"] svg { fill: none; }
 .icon-choice.selected {
   border-color: var(--theme);
-  background: color-mix(in srgb, var(--theme) 16%, white);
-  color: var(--theme);
+  background: color-mix(in srgb, var(--theme) 14%, white);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--theme) 28%, white);
 }
-body.plane-white-on-blue .icon-choice[data-icon="plane"],
-body.plane-white-on-blue .icon-choice[data-icon="plane"].selected {
+body.plane-white-on-blue .icon-choice.selected {
   background: var(--theme);
   color: #ffffff;
   border-color: var(--theme);
 }
-body.plane-blue-on-white .icon-choice[data-icon="plane"],
-body.plane-blue-on-white .icon-choice[data-icon="plane"].selected {
+body.plane-white-on-blue .icon-choice.selected span {
+  color: #ffffff;
+}
+body.plane-blue-on-white .icon-choice.selected {
   background: #ffffff;
   color: var(--theme);
   border-color: var(--theme);
@@ -692,14 +706,28 @@ body.plane-blue-on-white .icon-choice[data-icon="plane"].selected {
   position: absolute;
   left: 16px;
   right: 16px;
-  bottom: 16px;
+  top: calc(var(--top-clear) + var(--bar) + 8px);
   height: 220px;
   border-radius: 16px;
   overflow: hidden;
   background: #05070b;
-  box-shadow: 0 12px 32px rgba(0,0,0,0.28);
-  z-index: 5;
-  pointer-events: none;
+  box-shadow: 0 12px 32px rgba(0,0,0,0.34);
+  z-index: 10;
+  pointer-events: auto;
+}
+.preview-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255,255,255,0.2);
+  color: #ffffff;
+  font-size: 18px;
+  line-height: 28px;
+  padding: 0;
 }
 .settings-globe-preview canvas {
   width: 100%;
@@ -1014,4 +1042,8 @@ body.plane-blue-on-white .icon-choice[data-icon="plane"].selected {
 @media (min-width: 431px) {
   body { display: grid; place-items: center; }
   #app { height: min(100%, 932px); border-radius: 18px; box-shadow: 0 20px 60px rgba(0,0,0,0.35); }
+}
+
+html, body, #app, .pager, .screen-globe, .globe-stage, #globe-canvas {
+  overscroll-behavior-x: none;
 }

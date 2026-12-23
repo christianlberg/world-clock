@@ -46,7 +46,12 @@
                 <path d="M7 11H6.2A2.2 2.2 0 0 0 4 13.2v5.6A2.2 2.2 0 0 0 6.2 21h11.6a2.2 2.2 0 0 0 2.2-2.2v-5.6A2.2 2.2 0 0 0 17.8 11H17" />
               </svg>
             </button>
-            <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings">⚙</button>
+            <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="3.2" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+            </button>
           </footer>
         </section>
 
@@ -99,6 +104,7 @@
         <div id="settings-body" class="settings-body"></div>
         <div id="settings-globe-preview" class="settings-globe-preview" hidden>
           <canvas id="settings-globe-canvas"></canvas>
+          <button type="button" id="btn-preview-close" class="preview-close" aria-label="Close preview">×</button>
         </div>
       </div>
 

@@ -65,6 +65,25 @@ function buildLineSegments(features, radius) {
   return geometry;
 }
 
+function buildTimeZoneMeridians(radius) {
+  const positions = [];
+  // 24 standard UTC time-zone boundaries every 15 deg (-172.5 to +172.5)
+  for (let k = 0; k < 24; k += 1) {
+    const lon = -172.5 + k * 15;
+    let prev = null;
+    for (let lat = -84; lat <= 84; lat += 3) {
+      const pt = lonLatToVec3(lon, lat, radius);
+      if (prev) {
+        positions.push(prev.x, prev.y, prev.z, pt.x, pt.y, pt.z);
+      }
+      prev = pt;
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  return geometry;
+}
+
 function featureBBox(feature) {
   let minLon = 180;
   let minLat = 90;
@@ -121,10 +140,11 @@ function findFeature(features, lon, lat) {
   return null;
 }
 
+// Compute shading in Earth-local space so the day-night terminator rotates WITH the Earth when orbiting.
 const VERT = `
-varying vec3 vWorldNormal;
+varying vec3 vLocalNormal;
 void main() {
-  vWorldNormal = normalize(mat3(modelMatrix) * normal);
+  vLocalNormal = normalize(normal);
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `;
@@ -132,20 +152,20 @@ void main() {
 const FRAG = `
 uniform vec3 sunDir;
 uniform vec3 dayc;
-varying vec3 vWorldNormal;
+varying vec3 vLocalNormal;
 void main() {
-  float ndotl = dot(normalize(vWorldNormal), normalize(sunDir));
-  float day = smoothstep(-0.18, 0.18, ndotl);
+  float ndotl = dot(normalize(vLocalNormal), normalize(sunDir));
+  float day = smoothstep(-0.12, 0.12, ndotl);
   vec3 night = vec3(0.022, 0.024, 0.028);
   vec3 color = mix(night, dayc, day);
   gl_FragColor = vec4(color, 1.0);
 }
 `;
 
-export const DEFAULT_GLOBE_DAY = 0.125;
-export const LIGHT_GREY_GLOBE_DAY = 0.32;
-export const GLOBE_DAY_MIN = 0.08;
-export const GLOBE_DAY_MAX = 0.4;
+export const DEFAULT_GLOBE_DAY = 0.28;
+export const LIGHT_GREY_GLOBE_DAY = 0.65;
+export const GLOBE_DAY_MIN = 0.14;
+export const GLOBE_DAY_MAX = 0.78;
 
 export function clampGlobeDay(value) {
   const n = Number(value);
@@ -154,20 +174,21 @@ export function clampGlobeDay(value) {
 }
 
 function dayColour(level) {
-  const scale = clampGlobeDay(level) / DEFAULT_GLOBE_DAY;
-  return new THREE.Vector3(0.125 * scale, 0.13 * scale, 0.14 * scale);
+  const v = clampGlobeDay(level);
+  return new THREE.Vector3(v, Math.min(1, v * 1.015), Math.min(1, v * 1.04));
 }
 
 export class GlobeView {
-  constructor(canvas, { countries, timezones, onPick }) {
+  constructor(canvas, { countries, timezones, onPick, interactive = true }) {
     this.canvas = canvas;
     this.onPick = onPick;
+    this.interactive = interactive;
     this.countries = countries.features;
     this.timezones = timezones.features;
     for (const f of this.countries) f._bbox = featureBBox(f);
     for (const f of this.timezones) f._bbox = featureBBox(f);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
     this.renderer.setClearColor(0x05070b, 1);
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 20);
@@ -188,20 +209,23 @@ export class GlobeView {
     this.globe.add(sphere);
     this.sphere = sphere;
 
+    // Single consistent theme colour for continent/country outlines and time-zone meridians.
+    this.countryMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: false, opacity: 1 });
     this.countryLines = new THREE.LineSegments(
       buildLineSegments(this.countries, 1.006),
-      new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: false, opacity: 1 })
+      this.countryMaterial
     );
-    this.zoneMaterial = new THREE.LineBasicMaterial({ color: 0xffffff });
-    this.zoneLines = new THREE.Group();
-    for (const radius of [1.007, 1.010, 1.013, 1.016]) {
-      const lines = new THREE.LineSegments(buildLineSegments(this.timezones, radius), this.zoneMaterial);
-      lines.renderOrder = 2;
-      this.zoneLines.add(lines);
-    }
-    this.countryLines.renderOrder = 1;
-    this.globe.add(this.countryLines);
+    this.countryLines.renderOrder = 2;
+
+    this.zoneMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: true, opacity: 0.72 });
+    this.zoneLines = new THREE.LineSegments(
+      buildTimeZoneMeridians(1.004),
+      this.zoneMaterial
+    );
+    this.zoneLines.renderOrder = 1;
+
     this.globe.add(this.zoneLines);
+    this.globe.add(this.countryLines);
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
@@ -212,10 +236,10 @@ export class GlobeView {
     this.pinchStart = 0;
     this.pinchDist = 4.35;
     this.rotX = 0.18;
-    this.rotY = -0.15;
+    this.rotY = -1.92;
     this.applyRotation();
 
-    this.bind();
+    if (this.interactive) this.bind();
     this.resize();
     this.running = true;
     this.tick = this.tick.bind(this);
@@ -224,12 +248,16 @@ export class GlobeView {
 
   setTheme(hex) {
     const color = new THREE.Color(hex);
-    this.countryLines.material.color.copy(color);
-    this.zoneMaterial.color.set(0xffffff);
+    this.countryMaterial.color.copy(color);
+    this.zoneMaterial.color.copy(color);
   }
 
   setDayLight(level) {
     this.dayUniform.value.copy(dayColour(level));
+  }
+
+  setSunLonLat(lon, lat) {
+    this.sunUniform.value.copy(lonLatToVec3(lon, lat, 1));
   }
 
   setInstant(ms) {
@@ -241,7 +269,10 @@ export class GlobeView {
   applyRotation() {
     this.globe.rotation.x = this.rotX;
     this.globe.rotation.y = this.rotY;
-    if (this.instant) this.setInstant(this.instant);
+  }
+
+  renderNow() {
+    this.renderer.render(this.scene, this.camera);
   }
 
   resize() {
@@ -256,6 +287,7 @@ export class GlobeView {
   bind() {
     const el = this.canvas;
     el.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
       el.setPointerCapture(e.pointerId);
       this.dragging = true;
       this.moved = false;
@@ -264,6 +296,7 @@ export class GlobeView {
     });
     el.addEventListener("pointermove", (e) => {
       if (!this.dragging) return;
+      e.stopPropagation();
       const dx = e.clientX - this.lastX;
       const dy = e.clientY - this.lastY;
       if (Math.abs(dx) + Math.abs(dy) > 3) this.moved = true;
@@ -275,6 +308,7 @@ export class GlobeView {
       this.applyRotation();
     });
     el.addEventListener("pointerup", (e) => {
+      e.stopPropagation();
       this.dragging = false;
       if (!this.moved) this.pick(e);
     });
@@ -289,18 +323,30 @@ export class GlobeView {
       },
       { passive: false }
     );
-    el.addEventListener("touchstart", (e) => {
-      if (e.touches.length === 2) {
-        this.pinchStart = distance(e.touches[0], e.touches[1]);
-        this.pinchDist = this.camera.position.z;
-      }
-    });
-    el.addEventListener("touchmove", (e) => {
-      if (e.touches.length === 2 && this.pinchStart) {
-        const d = distance(e.touches[0], e.touches[1]);
-        this.camera.position.z = THREE.MathUtils.clamp(this.pinchDist * (this.pinchStart / d), 2.4, 6.2);
-      }
-    });
+    el.addEventListener(
+      "touchstart",
+      (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        if (e.touches.length === 2) {
+          this.pinchStart = distance(e.touches[0], e.touches[1]);
+          this.pinchDist = this.camera.position.z;
+        }
+      },
+      { passive: false }
+    );
+    el.addEventListener(
+      "touchmove",
+      (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        if (e.touches.length === 2 && this.pinchStart) {
+          const d = distance(e.touches[0], e.touches[1]);
+          this.camera.position.z = THREE.MathUtils.clamp(this.pinchDist * (this.pinchStart / d), 2.4, 6.2);
+        }
+      },
+      { passive: false }
+    );
     window.addEventListener("resize", () => this.resize());
   }
 
