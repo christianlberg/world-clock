@@ -1101,3 +1101,31 @@ html, body, #app, .pager, .screen-globe, .globe-stage, #globe-canvas {
     --blur-gap: 10px;
   }
 }
+
+#sheet-add.above-settings { z-index: 30; }
+.outline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 16px 12px;
+  background: var(--card);
+}
+.outline-controls input[type="color"] {
+  width: 44px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+}
+.outline-swatches { display: flex; gap: 8px; flex-wrap: wrap; }
+.outline-match {
+  border: 1px solid var(--theme);
+  background: transparent;
+  color: var(--theme);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 14px;
+}

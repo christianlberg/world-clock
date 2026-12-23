@@ -311,14 +311,34 @@ export class GlobeView {
     if (this.interactive) this.bind();
     this.resize();
     this.running = true;
+    this.paused = false;
     this.tick = this.tick.bind(this);
     requestAnimationFrame(this.tick);
   }
 
-  setTheme(hex) {
+  // Stop the render loop while this globe cannot be seen (hidden preview, list screen),
+  // so it does not keep the main thread busy and delay scrolling.
+  setPaused(paused) {
+    paused = !!paused;
+    if (paused === this.paused) return;
+    this.paused = paused;
+    if (!paused && this.running) {
+      this.lastTickTs = 0;
+      requestAnimationFrame(this.tick);
+      this.renderNow();
+    }
+  }
+
+  // Country/continent and time-zone line colour, separate from the theme (which still colours highlights).
+  setOutline(hex) {
     const color = new THREE.Color(hex);
     this.countryMaterial.color.copy(color);
     this.zoneMaterial.color.copy(color);
+    this.outlineHex = "#" + color.getHexString();
+  }
+
+  setTheme(hex) {
+    const color = new THREE.Color(hex);
     this.themeHex = "#" + color.getHexString();
     if (this.highlightedZone) {
       if (this.highlightMode === "country") this.drawCountryHighlight(this.highlightedZone);
@@ -814,7 +834,7 @@ export class GlobeView {
   }
 
   tick(now) {
-    if (!this.running) return;
+    if (!this.running || this.paused) return;
     const ts = now || performance.now();
     const dt = this.lastTickTs ? Math.min(0.05, Math.max(0.001, (ts - this.lastTickTs) / 1000)) : 0.016;
     this.lastTickTs = ts;

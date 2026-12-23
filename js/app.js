@@ -26,6 +26,10 @@ import {
 } from "./globe.js";
 
 const STORE_KEY = "christian.worldclock.v1";
+// Second copy of the same data. Used only if the main copy is missing, so settings survive
+// a release that cannot read the main copy. Never used to overwrite saved settings.
+const BACKUP_KEY = "christian.worldclock.v1.backup";
+const READABLE_OUTLINE = "#e6e6e6";
 const DEFAULT_CITY_IDS = [3369157, 4164138, 1622786, 2925533, 2643743, 2174003, 5368361];
 const DEFAULT_SETTINGS = {
   theme: "#1a8cff",
@@ -40,6 +44,8 @@ const DEFAULT_SETTINGS = {
   showFlags: true,
   showSunMoon: true,
   globeDay: DEFAULT_GLOBE_DAY,
+  // null = not chosen: follow the theme, except a very dark theme gets a light readable outline.
+  outlineColor: null,
 };
 const PRESET_COLORS = [
   "#1a8cff", "#5856d6", "#34c759", "#00c7be", "#ff9500", "#ff3b30",
@@ -68,25 +74,59 @@ const state = {
   globe: null,
   settingsGlobe: null,
   pickLetter: null,
+  pickMode: "add",
   lastHit: null,
   overlapScrubMin: 0,
   overlapDayStart: 0,
 };
 
 function save() {
-  localStorage.setItem(
-    STORE_KEY,
-    JSON.stringify({
-      cityIds: state.cityIds,
-      settings: state.settings,
-    })
-  );
+  const payload = JSON.stringify({
+    cityIds: state.cityIds,
+    settings: state.settings,
+  });
+  try {
+    localStorage.setItem(STORE_KEY, payload);
+  } catch {
+    /* storage unavailable */
+  }
+  try {
+    localStorage.setItem(BACKUP_KEY, payload);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function readStored(key) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || "null");
+    return raw && typeof raw === "object" ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 function load() {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+    let raw = readStored(STORE_KEY);
+    if (!raw) {
+      raw = readStored(BACKUP_KEY);
+      if (raw) {
+        try {
+          localStorage.setItem(STORE_KEY, JSON.stringify(raw));
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     if (!raw) return;
+    try {
+      // Keep the backup copy current, including settings saved by earlier releases.
+      const stored = JSON.stringify(raw);
+      if (localStorage.getItem(BACKUP_KEY) !== stored) localStorage.setItem(BACKUP_KEY, stored);
+    } catch {
+      /* ignore */
+    }
     if (Array.isArray(raw.cityIds) && raw.cityIds.length) state.cityIds = raw.cityIds;
     if (raw.settings) state.settings = { ...DEFAULT_SETTINGS, ...raw.settings };
     if (!raw.settings || raw.settings.nightRowsRev !== 2) {
@@ -110,6 +150,10 @@ function localZone() {
     if (fixed) return fixed.tz;
   }
   return deviceTimeZone();
+}
+
+function fixedCityActive() {
+  return !!(state.settings.fixedCity && cityById(state.settings.fixedCityId));
 }
 
 function localCity() {
@@ -160,6 +204,32 @@ function flagSrc(city) {
   return `flags/${code}.svg`;
 }
 
+function relativeLuminance(hex) {
+  const n = String(hex || "").replace("#", "");
+  if (n.length !== 6) return 1;
+  const parts = [0, 2, 4].map((i) => parseInt(n.slice(i, i + 2), 16) / 255);
+  const lin = parts.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+function isVeryDarkTheme(hex) {
+  return relativeLuminance(hex) < 0.08;
+}
+
+function outlineColorInUse() {
+  const chosen = state.settings.outlineColor;
+  if (chosen === "theme") return state.settings.theme;
+  if (typeof chosen === "string" && /^#[0-9a-f]{6}$/i.test(chosen)) return chosen.toLowerCase();
+  if (isVeryDarkTheme(state.settings.theme)) return READABLE_OUTLINE;
+  return state.settings.theme;
+}
+
+function applyGlobeColours(globe) {
+  if (!globe) return;
+  globe.setTheme(state.settings.theme);
+  globe.setOutline(outlineColorInUse());
+}
+
 function applyChrome() {
   const theme = state.settings.theme;
   document.documentElement.style.setProperty("--theme", theme);
@@ -177,7 +247,8 @@ function applyChrome() {
   $("pager").classList.toggle("show-globe", state.showGlobe);
   $("btn-now").classList.toggle("active", state.live && state.offsetHours === 0);
   if (state.globe) {
-    state.globe.setTheme(theme);
+    applyGlobeColours(state.globe);
+    state.globe.setPaused(!state.showGlobe);
     state.globe.setDayLight(state.settings.globeDay);
     state.globe.setInstant(displayedMs());
   }
@@ -310,10 +381,13 @@ function rowHtml(city, { local = false, liveParts }) {
   const flags = state.settings.showFlags && city.cc
     ? `<img class="flag" alt="" src="${flagSrc(city)}" />`
     : "";
-  const title = local ? "Current Local Time" : city.name;
-  const nameHtml = local ? "Current Local<br>Time" : city.name;
+  const fixedLocal = local && fixedCityActive();
+  const title = local && !fixedLocal ? "Current Local Time" : city.name;
+  const nameHtml = local && !fixedLocal ? "Current Local<br>Time" : city.name;
   const subtitle = local
-    ? city.region || "On my device"
+    ? fixedLocal
+      ? `Fixed city · ${city.region || city.tz}`
+      : city.region || "On my device"
     : city.region;
   const rowId = local ? 0 : city.id;
   const overlapSelected = !state.sharing && state.overlapIds.includes(rowId);
@@ -531,8 +605,12 @@ function workingSegments(city, dayStart) {
   return segments;
 }
 
+function localReferenceName() {
+  return fixedCityActive() ? localCity().name : "Current Local Time";
+}
+
 function overlapCityTitle(entry) {
-  return entry.id === 0 ? "Current Local Time" : entry.city.name;
+  return entry.id === 0 ? localReferenceName() : entry.city.name;
 }
 
 function scrubClock(minutes) {
@@ -597,7 +675,7 @@ function renderOverlapSheet() {
     : [{ id: 0, city: localCity(), benchmark: true }, ...cities];
   const rows = chartRows.map((entry) => {
     const city = entry.city;
-    const title = entry.benchmark ? "Current Local Time · benchmark" : overlapCityTitle(entry);
+    const title = entry.benchmark ? `${localReferenceName()} · benchmark` : overlapCityTitle(entry);
     const work = workingSegments(city, dayStart)
       .map((seg) => `<span class="overlap-work" style="left:${(seg.from * 100).toFixed(2)}%;width:${((seg.to - seg.from) * 100).toFixed(2)}%"></span>`)
       .join("");
@@ -924,7 +1002,7 @@ function applyGlobeDay(level) {
 
 function syncSettingsPreviewGlobe() {
   if (!state.settingsGlobe) return;
-  state.settingsGlobe.setTheme(state.settings.theme);
+  applyGlobeColours(state.settingsGlobe);
   state.settingsGlobe.setDayLight(state.settings.globeDay);
   // Africa centred (lon ~20E -> rotY = -110 deg = -1.92 rad) with terminator running vertically through the middle of Africa.
   state.settingsGlobe.rotX = 0.04;
@@ -956,12 +1034,14 @@ function showSettingsGlobePreview() {
   if (!panel) return;
   panel.hidden = false;
   ensureSettingsPreviewGlobe();
+  if (state.settingsGlobe) state.settingsGlobe.setPaused(false);
   requestAnimationFrame(() => syncSettingsPreviewGlobe());
 }
 
 function hideSettingsGlobePreview() {
   const panel = $("settings-globe-preview");
   if (panel) panel.hidden = true;
+  if (state.settingsGlobe) state.settingsGlobe.setPaused(true);
 }
 
 function resetSettings() {
@@ -992,6 +1072,16 @@ function renderSettings() {
         <label>Hue <input id="theme-h" type="range" min="0" max="360" value="210" /></label>
         <label>Saturation <input id="theme-s" type="range" min="0" max="100" value="100" /></label>
         <label>Lightness <input id="theme-l" type="range" min="10" max="80" value="55" /></label>
+      </div>
+    </div>
+    <div class="set-group">
+      <div class="set-row"><span>Globe Outline Colour<small>Country and time-zone lines</small></span><small id="outline-hex">${outlineColorInUse()}${state.settings.outlineColor ? (state.settings.outlineColor === "theme" ? " (theme)" : "") : " (auto)"}</small></div>
+      <div class="outline-controls">
+        <input id="set-outline-color" type="color" value="${outlineColorInUse()}" aria-label="Globe outline colour" />
+        <div class="swatches outline-swatches">
+          ${["#e6e6e6", "#d4af37", "#ffffff", "#1a8cff", "#ff9500", "#8e8e93"].map((c) => `<button type="button" class="swatch ${outlineColorInUse() === c ? "selected" : ""}" data-outline="${c}" style="background:${c}" aria-label="Outline ${c}"></button>`).join("")}
+        </div>
+        <button type="button" id="btn-outline-match" class="outline-match">Match theme colour</button>
       </div>
     </div>
     <div class="set-group">
@@ -1039,8 +1129,10 @@ function renderSettings() {
       <div class="set-row"><span>Fixed City<small>Keep one city as the local reference</small></span><input id="set-fixed" type="checkbox" ${s.fixedCity ? "checked" : ""} /></div>
       <div class="set-row"><span>Fixed city name</span>
         <select id="set-fixed-city">
-          ${[cityById(108410), ...state.cityIds.map(cityById)].filter(Boolean).filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i).map((c) => `<option value="${c.id}" ${s.fixedCityId === c.id ? "selected" : ""}>${c.name}</option>`).join("")}
+          ${[cityById(s.fixedCityId), cityById(108410), ...state.cityIds.map(cityById)].filter(Boolean).filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i).map((c) => `<option value="${c.id}" ${s.fixedCityId === c.id ? "selected" : ""}>${c.name}</option>`).join("")}
         </select>
+      </div>
+      <div class="set-row"><span>Any other city<small>Search all cities</small></span><button type="button" id="btn-fixed-search" class="outline-match">Choose city</button></div>
       </div>
     </div>
     <div class="set-group">
@@ -1306,7 +1398,8 @@ async function ensureGlobe() {
       applyChrome();
     },
   });
-  state.globe.setTheme(state.settings.theme);
+  applyGlobeColours(state.globe);
+  state.globe.setPaused(!state.showGlobe);
   state.globe.setDayLight(state.settings.globeDay);
   state.globe.setInstant(displayedMs());
 }
@@ -1531,6 +1624,8 @@ function bindUi() {
     renderList();
   });
   $("btn-add").addEventListener("click", () => {
+    state.pickMode = "add";
+    $("sheet-add").querySelector("h1").textContent = "City selection";
     $("sheet-add").hidden = false;
     state.pickLetter = "A";
     $("city-search").value = "";
@@ -1538,6 +1633,9 @@ function bindUi() {
   });
   $("btn-add-close").addEventListener("click", () => {
     $("sheet-add").hidden = true;
+    $("sheet-add").classList.remove("above-settings");
+    state.pickMode = "add";
+    $("sheet-add").querySelector("h1").textContent = "City selection";
   });
   $("city-search").addEventListener("input", () => {
     state.pickLetter = null;
@@ -1554,9 +1652,22 @@ function bindUi() {
     const row = e.target.closest("[data-add]");
     if (!row) return;
     const id = Number(row.dataset.add);
+    if (state.pickMode === "fixed") {
+      state.settings.fixedCityId = id;
+      state.settings.fixedCity = true;
+      state.pickMode = "add";
+      save();
+      $("sheet-add").hidden = true;
+      $("sheet-add").classList.remove("above-settings");
+      $("sheet-add").querySelector("h1").textContent = "City selection";
+      renderSettings();
+      renderList();
+      return;
+    }
     if (!state.cityIds.includes(id)) state.cityIds.push(id);
     save();
     $("sheet-add").hidden = true;
+    $("sheet-add").classList.remove("above-settings");
     renderList();
   });
   $("btn-settings").addEventListener("click", () => {
@@ -1586,12 +1697,57 @@ function bindUi() {
       if (!$("settings-globe-preview").hidden) syncSettingsPreviewGlobe();
     }
     if (e.target.id === "set-fixed") state.settings.fixedCity = e.target.checked;
-    if (e.target.id === "set-fixed-city") state.settings.fixedCityId = Number(e.target.value);
+    if (e.target.id === "set-fixed-city") {
+      state.settings.fixedCityId = Number(e.target.value);
+      state.settings.fixedCity = true;
+      const box = $("set-fixed");
+      if (box) box.checked = true;
+    }
+    if (e.target.id === "set-outline-color") {
+      state.settings.outlineColor = e.target.value.toLowerCase();
+      const label = $("outline-hex");
+      if (label) label.textContent = state.settings.outlineColor;
+    }
     save();
     applyChrome();
-    renderList();
+    // The list is covered by the settings sheet; it is rebuilt once when settings close.
+  });
+  $("settings-body").addEventListener("change", (e) => {
+    if (e.target.id === "set-fixed-city") {
+      state.settings.fixedCityId = Number(e.target.value);
+      state.settings.fixedCity = true;
+      const box = $("set-fixed");
+      if (box) box.checked = true;
+      save();
+      applyChrome();
+    }
   });
   $("settings-body").addEventListener("click", (e) => {
+    const outlineSwatch = e.target.closest("[data-outline]");
+    if (outlineSwatch) {
+      state.settings.outlineColor = outlineSwatch.dataset.outline;
+      save();
+      applyChrome();
+      renderSettings();
+      return;
+    }
+    if (e.target.closest("#btn-outline-match")) {
+      state.settings.outlineColor = "theme";
+      save();
+      applyChrome();
+      renderSettings();
+      return;
+    }
+    if (e.target.closest("#btn-fixed-search")) {
+      state.pickMode = "fixed";
+      $("sheet-add").querySelector("h1").textContent = "Fixed city";
+      $("city-search").value = "";
+      state.pickLetter = null;
+      renderPicker();
+      $("sheet-add").classList.add("above-settings");
+      $("sheet-add").hidden = false;
+      return;
+    }
     if (e.target.closest("#btn-reset-settings")) {
       hideSettingsGlobePreview();
       resetSettings();
