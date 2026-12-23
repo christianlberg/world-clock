@@ -230,6 +230,41 @@ function applyGlobeColours(globe) {
   globe.setOutline(outlineColorInUse());
 }
 
+function hexHueSatLight(hex) {
+  const n = String(hex || "").replace("#", "");
+  if (n.length !== 6) return null;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(n.slice(i, i + 2), 16) / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const sat = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return { h: h * 60, s: sat, l };
+}
+
+function contrastRatio(a, b) {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+// Navy theme (the navy preset #0b1f3a, the icon navy #1f3861, or a dark navy close to them):
+// text and icons on the theme-coloured bars use gold instead of white.
+const NAVY_GOLD = "#d4af37";
+function isNavyTheme(hex) {
+  const hsl = hexHueSatLight(hex);
+  if (!hsl) return false;
+  if (hsl.h < 205 || hsl.h > 245) return false;
+  if (hsl.s < 0.35) return false;
+  if (hsl.l < 0.05 || hsl.l > 0.32) return false;
+  return contrastRatio(hex, NAVY_GOLD) >= 4.5;
+}
+
 function applyChrome() {
   const theme = state.settings.theme;
   document.documentElement.style.setProperty("--theme", theme);
@@ -244,6 +279,9 @@ function applyChrome() {
   document.body.classList.toggle("plane-white-on-blue", planeScheme === "white-on-blue");
   document.body.classList.toggle("plane-blue-on-white", planeScheme === "blue-on-white");
   document.body.classList.toggle("night-bg", !!state.settings.nightBackground);
+  document.body.classList.toggle("navy-gold", isNavyTheme(theme));
+  // Fixed City on: keep the top row in place while the other cities scroll.
+  document.body.classList.toggle("fixed-city", fixedCityActive());
   $("pager").classList.toggle("show-globe", state.showGlobe);
   $("btn-now").classList.toggle("active", state.live && state.offsetHours === 0);
   if (state.globe) {
@@ -1085,10 +1123,10 @@ function renderSettings() {
       </div>
     </div>
     <div class="set-group">
-      <div class="set-row"><span>Time Bar<small>Display</small></span><input id="set-timebar" type="checkbox" ${s.timeBar ? "checked" : ""} /></div>
-      <div class="set-row"><span>Position</span>
+      <label class="set-row"><span>Time Bar<small>Display</small></span><input id="set-timebar" type="checkbox" ${s.timeBar ? "checked" : ""} /></label>
+      <label class="set-row"><span>Position</span>
         <select id="set-pos"><option value="right" ${s.timeBarPosition === "right" ? "selected" : ""}>Right</option><option value="left" ${s.timeBarPosition === "left" ? "selected" : ""}>Left</option></select>
-      </div>
+      </label>
       <div class="set-row"><span>Icon<small>Shown on the side time bar</small></span></div>
       <div class="icon-picker" role="radiogroup" aria-label="Time bar icon">
         ${TIMEBAR_ICONS.map((ic) => {
@@ -1123,17 +1161,16 @@ function renderSettings() {
     </div>
     <div class="set-group">
       <div class="set-row"><span>Time<small>Time Format</small></span><span>24-Hour Time</span></div>
-      <div class="set-row"><span>Background Color of Nighttime</span><input id="set-night" type="checkbox" ${s.nightBackground ? "checked" : ""} /></div>
-      <div class="set-row"><span>Show country flags</span><input id="set-flags" type="checkbox" ${s.showFlags ? "checked" : ""} /></div>
-      <div class="set-row"><span>Sun and moon icons<small>Show under each time</small></span><input id="set-sunmoon" type="checkbox" ${s.showSunMoon !== false ? "checked" : ""} /></div>
-      <div class="set-row"><span>Fixed City<small>Keep one city as the local reference</small></span><input id="set-fixed" type="checkbox" ${s.fixedCity ? "checked" : ""} /></div>
-      <div class="set-row"><span>Fixed city name</span>
+      <label class="set-row"><span>Background Color of Nighttime</span><input id="set-night" type="checkbox" ${s.nightBackground ? "checked" : ""} /></label>
+      <label class="set-row"><span>Show country flags</span><input id="set-flags" type="checkbox" ${s.showFlags ? "checked" : ""} /></label>
+      <label class="set-row"><span>Sun and moon icons<small>Show under each time</small></span><input id="set-sunmoon" type="checkbox" ${s.showSunMoon !== false ? "checked" : ""} /></label>
+      <label class="set-row"><span>Fixed City<small>Keeps the top city in place while the other cities scroll</small></span><input id="set-fixed" type="checkbox" ${s.fixedCity ? "checked" : ""} /></label>
+      <label class="set-row"><span>Fixed city name</span>
         <select id="set-fixed-city">
           ${[cityById(s.fixedCityId), cityById(108410), ...state.cityIds.map(cityById)].filter(Boolean).filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i).map((c) => `<option value="${c.id}" ${s.fixedCityId === c.id ? "selected" : ""}>${c.name}</option>`).join("")}
         </select>
-      </div>
+      </label>
       <div class="set-row"><span>Any other city<small>Search all cities</small></span><button type="button" id="btn-fixed-search" class="outline-match">Choose city</button></div>
-      </div>
     </div>
     <div class="set-group">
       <div class="set-row"><span>Works offline after it is added to the Home Screen, including the globe.</span></div>
@@ -1683,26 +1720,31 @@ function bindUi() {
   };
   $("btn-settings-close").addEventListener("click", closeSettings);
   $("btn-settings-done").addEventListener("click", closeSettings);
-  $("settings-body").addEventListener("input", (e) => {
-    if (e.target.id === "theme-h" || e.target.id === "theme-s" || e.target.id === "theme-l") {
-      setTheme(hslToHex(Number($("theme-h").value), Number($("theme-s").value), Number($("theme-l").value)));
-    }
-    if (e.target.id === "set-timebar") state.settings.timeBar = e.target.checked;
-    if (e.target.id === "set-pos") state.settings.timeBarPosition = e.target.value;
-    if (e.target.id === "set-night") state.settings.nightBackground = e.target.checked;
-    if (e.target.id === "set-flags") state.settings.showFlags = e.target.checked;
-    if (e.target.id === "set-sunmoon") state.settings.showSunMoon = e.target.checked;
-    if (e.target.id === "set-globe-day") {
-      applyGlobeDay(Number(e.target.value) / 1000);
-      if (!$("settings-globe-preview").hidden) syncSettingsPreviewGlobe();
-    }
-    if (e.target.id === "set-fixed") state.settings.fixedCity = e.target.checked;
-    if (e.target.id === "set-fixed-city") {
+  const applySettingControl = (e) => {
+    const id = e.target.id;
+    if (id === "set-timebar") state.settings.timeBar = e.target.checked;
+    else if (id === "set-pos") state.settings.timeBarPosition = e.target.value;
+    else if (id === "set-night") state.settings.nightBackground = e.target.checked;
+    else if (id === "set-flags") state.settings.showFlags = e.target.checked;
+    else if (id === "set-sunmoon") state.settings.showSunMoon = e.target.checked;
+    else if (id === "set-fixed") state.settings.fixedCity = e.target.checked;
+    else if (id === "set-fixed-city") {
       state.settings.fixedCityId = Number(e.target.value);
       state.settings.fixedCity = true;
       const box = $("set-fixed");
       if (box) box.checked = true;
+    } else return false;
+    return true;
+  };
+  $("settings-body").addEventListener("input", (e) => {
+    if (e.target.id === "theme-h" || e.target.id === "theme-s" || e.target.id === "theme-l") {
+      setTheme(hslToHex(Number($("theme-h").value), Number($("theme-s").value), Number($("theme-l").value)));
     }
+    if (e.target.id === "set-globe-day") {
+      applyGlobeDay(Number(e.target.value) / 1000);
+      if (!$("settings-globe-preview").hidden) syncSettingsPreviewGlobe();
+    }
+    applySettingControl(e);
     if (e.target.id === "set-outline-color") {
       state.settings.outlineColor = e.target.value.toLowerCase();
       const label = $("outline-hex");
@@ -1713,13 +1755,11 @@ function bindUi() {
     // The list is covered by the settings sheet; it is rebuilt once when settings close.
   });
   $("settings-body").addEventListener("change", (e) => {
-    if (e.target.id === "set-fixed-city") {
-      state.settings.fixedCityId = Number(e.target.value);
-      state.settings.fixedCity = true;
-      const box = $("set-fixed");
-      if (box) box.checked = true;
+    // Some browsers report a switch or menu choice only as a change event.
+    if (applySettingControl(e)) {
       save();
       applyChrome();
+      renderList();
     }
   });
   $("settings-body").addEventListener("click", (e) => {

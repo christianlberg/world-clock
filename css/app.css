@@ -1129,3 +1129,54 @@ html, body, #app, .pager, .screen-globe, .globe-stage, #globe-canvas {
   font: inherit;
   font-size: 14px;
 }
+
+/* Fixed City on: the top city row stays in place while the other cities scroll. */
+body.fixed-city #city-list > .row.local,
+body.fixed-city #city-list > .row-shell.local-shell {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+body.fixed-city #city-list > .row.local,
+body.fixed-city #city-list > .row-shell.local-shell {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+body.fixed-city #city-list > .row-shell.local-shell .row.local { box-shadow: none; }
+
+/* Settings rows: tapping the row text works the switch or menu, and switches are easier to hit. */
+label.set-row { cursor: pointer; }
+.settings-body input[type="checkbox"] {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  flex: none;
+}
+
+/* Navy theme: gold text and icons on the theme-coloured bars, menus and controls. */
+body.navy-gold { --theme-ink: #d4af37; }
+body.navy-gold .pill {
+  color: #d4af37;
+  border-color: rgba(212, 175, 55, 0.9);
+}
+body.navy-gold .pill.active {
+  background: #d4af37;
+  color: var(--theme);
+}
+body.navy-gold .icon-btn { color: #d4af37; }
+body.navy-gold #btn-share.share-confirm {
+  background: #d4af37;
+  color: var(--theme);
+}
+body.navy-gold .timebar-track { color: #d4af37; }
+body.navy-gold .timebar-mark svg { fill: #d4af37; }
+body.navy-gold.plane-blue-on-white .timebar-track { color: var(--theme); }
+body.navy-gold.plane-blue-on-white .timebar-mark svg { fill: var(--theme); }
+body.navy-gold .overlap-cta {
+  background: #d4af37;
+  color: var(--theme);
+}
+body.navy-gold.plane-white-on-blue .icon-choice.selected,
+body.navy-gold.plane-white-on-blue .icon-choice.selected span {
+  color: #d4af37;
+}
+body.navy-gold .plane-scheme-swatch.white-on-blue { color: #d4af37; }
