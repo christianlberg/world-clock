@@ -206,6 +206,7 @@ export class GlobeView {
     this.tzBoundaries = (tzBoundaries || timezones).features;
     for (const f of this.countries) f._bbox = featureBBox(f);
     for (const f of this.timezones) f._bbox = featureBBox(f);
+    for (const f of this.tzBoundaries) if (!f._bbox) f._bbox = featureBBox(f);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
     this.renderer.setClearColor(0x05070b, 1);
@@ -266,6 +267,28 @@ export class GlobeView {
     this.globe.add(this.zoneLines);
     this.globe.add(this.countryLines);
 
+    // Ocean tap highlight: a semi-transparent fill of the tapped real time-zone polygon
+    // (data/tz-boundaries.json), painted on an equirectangular canvas and wrapped on a sphere
+    // just above the globe surface but below both line layers, so outlines stay visible.
+    this.themeHex = "#1a8cff";
+    this.highlightCanvas = document.createElement("canvas");
+    this.highlightCanvas.width = 4096;
+    this.highlightCanvas.height = 2048;
+    this.highlightTexture = new THREE.CanvasTexture(this.highlightCanvas);
+    this.highlightTexture.colorSpace = THREE.SRGBColorSpace;
+    this.highlightTexture.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy?.() || 1);
+    this.highlightMaterial = new THREE.MeshBasicMaterial({
+      map: this.highlightTexture,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+    });
+    this.highlightMesh = new THREE.Mesh(new THREE.SphereGeometry(1.002, 144, 72), this.highlightMaterial);
+    this.highlightMesh.renderOrder = 0.5;
+    this.highlightMesh.visible = false;
+    this.globe.add(this.highlightMesh);
+    this.highlightedZone = null;
+
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
     this.dragging = false;
@@ -296,6 +319,8 @@ export class GlobeView {
     const color = new THREE.Color(hex);
     this.countryMaterial.color.copy(color);
     this.zoneMaterial.color.copy(color);
+    this.themeHex = "#" + color.getHexString();
+    if (this.highlightedZone) this.drawZoneHighlight(this.highlightedZone);
   }
 
   setDayLight(level) {
@@ -477,6 +502,52 @@ export class GlobeView {
     window.addEventListener("resize", () => this.resize());
   }
 
+  drawZoneHighlight(feature) {
+    const canvas = this.highlightCanvas;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    if (!feature) return;
+    const polys =
+      feature.geometry.type === "Polygon"
+        ? [feature.geometry.coordinates]
+        : feature.geometry.type === "MultiPolygon"
+          ? feature.geometry.coordinates
+          : [];
+    ctx.beginPath();
+    for (const poly of polys) {
+      for (const ring of poly) {
+        if (!ring || ring.length < 3) continue;
+        ring.forEach(([lon, lat], i) => {
+          const x = ((lon + 180) / 360) * w;
+          const y = ((90 - lat) / 180) * h;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+      }
+    }
+    const hex = this.themeHex.replace("#", "");
+    const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    ctx.fillStyle = "rgba(" + rgb.join(", ") + ", 0.42)";
+    ctx.fill("evenodd");
+    this.highlightTexture.needsUpdate = true;
+  }
+
+  showZoneHighlight(feature) {
+    this.highlightedZone = feature;
+    this.drawZoneHighlight(feature);
+    this.highlightMesh.visible = true;
+    this.canvas.dataset.zoneHighlight = feature?.properties?.name ?? "";
+  }
+
+  clearZoneHighlight() {
+    this.highlightedZone = null;
+    this.highlightMesh.visible = false;
+    delete this.canvas.dataset.zoneHighlight;
+  }
+
   pick(event) {
     const rect = this.canvas.getBoundingClientRect();
     this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
@@ -484,6 +555,7 @@ export class GlobeView {
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const hits = this.raycaster.intersectObject(this.sphere);
     if (!hits.length) {
+      this.clearZoneHighlight();
       this.onPick?.(null);
       return;
     }
@@ -491,7 +563,18 @@ export class GlobeView {
     const { lon, lat } = vec3ToLonLat(local);
     const zone = findFeature(this.timezones, lon, lat);
     const country = findFeature(this.countries, lon, lat);
-    this.onPick?.({ lon, lat, zone, country });
+    // A tap over the ocean highlights the whole real time-zone polygon under it.
+    // A tap on land never fills a zone, so it cannot be mistaken for a country selection;
+    // it only clears any ocean highlight. The info card behaviour is unchanged for both.
+    let boundary = null;
+    if (!country) {
+      boundary = findFeature(this.tzBoundaries, lon, lat);
+      if (boundary) this.showZoneHighlight(boundary);
+      else this.clearZoneHighlight();
+    } else {
+      this.clearZoneHighlight();
+    }
+    this.onPick?.({ lon, lat, zone, country, ocean: !country, highlightedZone: boundary });
   }
 
   tick(now) {
