@@ -34,6 +34,37 @@ function walkRings(geometry, visit) {
   }
 }
 
+// Long chords between two points on the sphere dip toward the centre and can sink
+// below another line layer or the globe surface. Split segments so no piece spans
+// more than MAX_SEGMENT_ANGLE, keeping every chord just outside its radius.
+const MAX_SEGMENT_ANGLE = THREE.MathUtils.degToRad(1.5);
+
+function pushArc(a, b, radius, positions) {
+  const ua = a.clone().normalize();
+  const ub = b.clone().normalize();
+  const angle = ua.angleTo(ub);
+  const steps = Math.max(1, Math.ceil(angle / MAX_SEGMENT_ANGLE));
+  let prev = ua.clone().multiplyScalar(radius);
+  for (let s = 1; s <= steps; s += 1) {
+    let p;
+    if (s === steps) {
+      p = ub.clone();
+    } else if (angle < 1e-9) {
+      p = ua.clone();
+    } else {
+      const t = s / steps;
+      const sa = Math.sin((1 - t) * angle) / Math.sin(angle);
+      const sb = Math.sin(t * angle) / Math.sin(angle);
+      p = ua.clone().multiplyScalar(sa).add(ub.clone().multiplyScalar(sb));
+      if (p.lengthSq() < 1e-12) p = ua.clone();
+      p.normalize();
+    }
+    p.multiplyScalar(radius);
+    positions.push(prev.x, prev.y, prev.z, p.x, p.y, p.z);
+    prev = p;
+  }
+}
+
 function ringToPositions(ring, radius) {
   const pts = [];
   let prevLon = null;
@@ -56,7 +87,7 @@ function buildLineSegments(features, radius) {
       const pts = ringToPositions(ring, radius);
       for (let i = 1; i < pts.length; i += 1) {
         if (!pts[i] || !pts[i - 1]) continue;
-        positions.push(pts[i - 1].x, pts[i - 1].y, pts[i - 1].z, pts[i].x, pts[i].y, pts[i].z);
+        pushArc(pts[i - 1], pts[i], radius, positions);
       }
     });
   }
@@ -198,14 +229,34 @@ export class GlobeView {
     this.sphere = sphere;
 
     // Single consistent theme colour for both continent/country outlines and real-world time-zone polygon boundaries.
-    this.countryMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: false, opacity: 1 });
+    // Layering is fixed by draw order, not by depth, so it is the same on every continent:
+    //   sphere (writes depth) -> time-zone lines -> country/coast outlines.
+    // Both line layers test depth against the sphere only (so the far side stays hidden) and do not
+    // write depth, so country/coast outlines always paint over time-zone lines where they overlap,
+    // and time-zone lines always paint over the globe surface.
+    // three.js draws every opaque object before any transparent one, so the country lines are
+    // marked transparent (opacity 1, visually identical) to share the transparent pass with the
+    // time-zone lines, where renderOrder decides the order.
+    this.countryMaterial = new THREE.LineBasicMaterial({
+      color: 0x1a8cff,
+      transparent: true,
+      opacity: 1,
+      depthTest: true,
+      depthWrite: false,
+    });
     this.countryLines = new THREE.LineSegments(
       buildLineSegments(this.countries, 1.006),
       this.countryMaterial
     );
     this.countryLines.renderOrder = 2;
 
-    this.zoneMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: true, opacity: 0.78 });
+    this.zoneMaterial = new THREE.LineBasicMaterial({
+      color: 0x1a8cff,
+      transparent: true,
+      opacity: 0.78,
+      depthTest: true,
+      depthWrite: false,
+    });
     this.zoneLines = new THREE.LineSegments(
       buildLineSegments(this.tzBoundaries, 1.0045),
       this.zoneMaterial
