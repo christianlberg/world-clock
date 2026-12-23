@@ -211,7 +211,7 @@ export class GlobeView {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
     this.renderer.setClearColor(0x05070b, 1);
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 20);
+    this.camera = new THREE.PerspectiveCamera(38, 1, 0.02, 20);
     this.camera.position.set(0, 0, 4.35);
 
     this.globe = new THREE.Group();
@@ -472,7 +472,7 @@ export class GlobeView {
       "wheel",
       (e) => {
         e.preventDefault();
-        this.camera.position.z = THREE.MathUtils.clamp(this.camera.position.z + e.deltaY * 0.002, 2.4, 6.2);
+        this.camera.position.z = THREE.MathUtils.clamp(this.camera.position.z + e.deltaY * 0.002, 1.16, 6.2);
       },
       { passive: false }
     );
@@ -497,7 +497,7 @@ export class GlobeView {
         e.preventDefault();
         if (e.touches.length === 2 && this.pinchStart) {
           const d = distance(e.touches[0], e.touches[1]);
-          this.camera.position.z = THREE.MathUtils.clamp(this.pinchDist * (this.pinchStart / d), 2.4, 6.2);
+          this.camera.position.z = THREE.MathUtils.clamp(this.pinchDist * (this.pinchStart / d), 1.16, 6.2);
         }
       },
       { passive: false }
