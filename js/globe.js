@@ -502,6 +502,12 @@ export class GlobeView {
     window.addEventListener("resize", () => this.resize());
   }
 
+  featuresForZone(feature) {
+    if (!feature) return [];
+    const key = String(feature.properties?.name ?? feature.properties?.zone ?? "");
+    return this.tzBoundaries.filter((item) => String(item.properties?.name ?? item.properties?.zone ?? "") === key);
+  }
+
   drawZoneHighlight(feature) {
     const canvas = this.highlightCanvas;
     const ctx = canvas.getContext("2d");
@@ -509,29 +515,32 @@ export class GlobeView {
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     if (!feature) return;
-    const polys =
-      feature.geometry.type === "Polygon"
-        ? [feature.geometry.coordinates]
-        : feature.geometry.type === "MultiPolygon"
-          ? feature.geometry.coordinates
-          : [];
-    ctx.beginPath();
-    for (const poly of polys) {
-      for (const ring of poly) {
-        if (!ring || ring.length < 3) continue;
-        ring.forEach(([lon, lat], i) => {
-          const x = ((lon + 180) / 360) * w;
-          const y = ((90 - lat) / 180) * h;
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.closePath();
-      }
-    }
+    const features = this.featuresForZone(feature);
     const hex = this.themeHex.replace("#", "");
     const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
     ctx.fillStyle = "rgba(" + rgb.join(", ") + ", 0.42)";
-    ctx.fill("evenodd");
+    for (const item of features.length ? features : [feature]) {
+      const polys =
+        item.geometry.type === "Polygon"
+          ? [item.geometry.coordinates]
+          : item.geometry.type === "MultiPolygon"
+            ? item.geometry.coordinates
+            : [];
+      ctx.beginPath();
+      for (const poly of polys) {
+        for (const ring of poly) {
+          if (!ring || ring.length < 3) continue;
+          ring.forEach(([lon, lat], i) => {
+            const x = ((lon + 180) / 360) * w;
+            const y = ((90 - lat) / 180) * h;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          });
+          ctx.closePath();
+        }
+      }
+      ctx.fill("evenodd");
+    }
     this.highlightTexture.needsUpdate = true;
   }
 
@@ -563,17 +572,12 @@ export class GlobeView {
     const { lon, lat } = vec3ToLonLat(local);
     const zone = findFeature(this.timezones, lon, lat);
     const country = findFeature(this.countries, lon, lat);
-    // A tap over the ocean highlights the whole real time-zone polygon under it.
-    // A tap on land never fills a zone, so it cannot be mistaken for a country selection;
-    // it only clears any ocean highlight. The info card behaviour is unchanged for both.
-    let boundary = null;
-    if (!country) {
-      boundary = findFeature(this.tzBoundaries, lon, lat);
-      if (boundary) this.showZoneHighlight(boundary);
-      else this.clearZoneHighlight();
-    } else {
-      this.clearZoneHighlight();
-    }
+    // A tap highlights every polygon that shares the tapped time-zone offset,
+    // on land or ocean, so split regions such as Egypt and South Africa fill together
+    // and land zones such as India are included.
+    let boundary = findFeature(this.tzBoundaries, lon, lat);
+    if (boundary) this.showZoneHighlight(boundary);
+    else this.clearZoneHighlight();
     this.onPick?.({ lon, lat, zone, country, ocean: !country, highlightedZone: boundary });
   }
 
