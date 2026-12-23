@@ -94,6 +94,13 @@ button { cursor: pointer; }
   height: 36px;
 }
 .nav-spacer { width: 36px; justify-self: end; }
+/* List header labels sit in the iOS top fade. Shift them down by half a
+   capital-letter height (about 6px at 17px) without changing the bar size. */
+.screen-list > .nav > #btn-edit,
+.screen-list > .nav > h1,
+.screen-list > .nav > #btn-add {
+  transform: translateY(6px);
+}
 
 .overlap {
   display: block;
