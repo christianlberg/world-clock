@@ -459,7 +459,7 @@ function overlapScrubMs() {
 
 function overlapRowWhen(city) {
   const parts = zonedParts(overlapScrubMs(), city.tz);
-  return `${formatTime(parts)} · ${dayPeriod(parts.hour)}`;
+  return `${formatTime(parts)} · ${dayPeriod(parts.hour)} · local`;
 }
 
 function syncOverlapScrub() {
@@ -531,6 +531,7 @@ function renderOverlapSheet() {
         </div>
       </div>
       <div class="overlap-scale"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+      <div class="overlap-scale-zone">${zoneName} time</div>
     </div>
     <div class="overlap-legend">
       <span><i class="legend-work"></i>Working hours</span>

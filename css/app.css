@@ -1014,6 +1014,13 @@ body.plane-blue-on-white .icon-choice.selected {
 .overlap-scale span:nth-child(3) { left: 50%; }
 .overlap-scale span:nth-child(4) { left: 75%; }
 .overlap-scale span:nth-child(5) { right: 0; transform: none; }
+.overlap-scale-zone {
+  margin-top: 2px;
+  text-align: center;
+  color: #16324f;
+  font-size: 12px;
+  font-weight: 650;
+}
 .overlap-legend {
   display: flex;
   gap: 14px;
