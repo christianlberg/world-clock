@@ -1,0 +1,1455 @@
+import {
+  addLocalDays,
+  deviceTimeZone,
+  diffHours,
+  formatDateLine,
+  formatDiff,
+  formatTime,
+  isNightAt,
+  isWorkingHours,
+  moonPhase,
+  moonPhaseName,
+  roundToNearestHour,
+  sameYmd,
+  upcomingDstChange,
+  zonedParts,
+  zonedTimeToUtc,
+  zoneCityName,
+} from "./time.js";
+import {
+  GlobeView,
+  DEFAULT_GLOBE_DAY,
+  LIGHT_GREY_GLOBE_DAY,
+  GLOBE_DAY_MIN,
+  GLOBE_DAY_MAX,
+  clampGlobeDay,
+} from "./globe.js";
+
+const STORE_KEY = "christian.worldclock.v1";
+const DEFAULT_CITY_IDS = [3369157, 4164138, 1622786, 2925533, 2643743, 2174003, 5368361];
+const DEFAULT_SETTINGS = {
+  theme: "#1a8cff",
+  timeBar: true,
+  timeBarPosition: "right",
+  timeBarIcon: "plane",
+  planeScheme: "white-on-blue",
+  nightBackground: true,
+  nightRowsRev: 2,
+  fixedCity: false,
+  fixedCityId: 108410,
+  showFlags: true,
+  showSunMoon: true,
+  globeDay: DEFAULT_GLOBE_DAY,
+};
+const PRESET_COLORS = [
+  "#1a8cff", "#5856d6", "#34c759", "#00c7be", "#ff9500", "#ff3b30",
+  "#ff2d55", "#af52de", "#a2845e", "#8e8e93", "#0b1f3a", "#d4af37",
+];
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  cities: [],
+  meta: { countries: {} },
+  countriesGeo: null,
+  timezonesGeo: null,
+  cityIds: [...DEFAULT_CITY_IDS],
+  settings: { ...DEFAULT_SETTINGS },
+  editing: false,
+  sharing: false,
+  shareIds: [],
+  overlapIds: [],
+  openDeleteId: null,
+  deleteAnimId: null,
+  live: true,
+  pinnedMs: Date.now(),
+  offsetHours: 0,
+  showGlobe: false,
+  globe: null,
+  settingsGlobe: null,
+  pickLetter: null,
+  lastHit: null,
+  overlapScrubMin: 0,
+  overlapDayStart: 0,
+};
+
+function save() {
+  localStorage.setItem(
+    STORE_KEY,
+    JSON.stringify({
+      cityIds: state.cityIds,
+      settings: state.settings,
+    })
+  );
+}
+
+function load() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORE_KEY) || "null");
+    if (!raw) return;
+    if (Array.isArray(raw.cityIds) && raw.cityIds.length) state.cityIds = raw.cityIds;
+    if (raw.settings) state.settings = { ...DEFAULT_SETTINGS, ...raw.settings };
+    if (!raw.settings || raw.settings.nightRowsRev !== 2) {
+      state.settings.nightBackground = true;
+      state.settings.nightRowsRev = 2;
+    }
+    state.settings.globeDay = clampGlobeDay(state.settings.globeDay);
+    if (state.settings.showSunMoon !== false) state.settings.showSunMoon = true;
+  } catch {
+    /* keep defaults */
+  }
+}
+
+function cityById(id) {
+  return state.cities.find((c) => c.id === id);
+}
+
+function localZone() {
+  if (state.settings.fixedCity) {
+    const fixed = cityById(state.settings.fixedCityId);
+    if (fixed) return fixed.tz;
+  }
+  return deviceTimeZone();
+}
+
+function localCity() {
+  if (state.settings.fixedCity) {
+    const fixed = cityById(state.settings.fixedCityId);
+    if (fixed) return fixed;
+  }
+  const zone = deviceTimeZone();
+  const named = state.cities.find((c) => c.tz === zone && c.name === zoneCityName(zone));
+  const match = named || state.cities.find((c) => c.tz === zone);
+  if (match) {
+    return { ...match, name: "Current Local Time", region: match.name };
+  }
+  return {
+    id: 0,
+    name: "Current Local Time",
+    cc: "",
+    region: "On my device",
+    tz: zone,
+    lat: 0,
+    lon: 0,
+    pop: 0,
+    aliases: [],
+  };
+}
+
+function displayedMs() {
+  const base = state.live ? Date.now() : state.pinnedMs;
+  return base + state.offsetHours * 3600000;
+}
+
+function liveBaseMs() {
+  return state.live ? Date.now() : state.pinnedMs;
+}
+
+function flagSrc(city) {
+  if (!city?.cc) return "";
+  let code = city.cc.toLowerCase();
+  if (city.cc === "GB") {
+    const map = {
+      England: "gb-eng",
+      Scotland: "gb-sct",
+      Wales: "gb-wls",
+      "Northern Ireland": "gb-nir",
+    };
+    code = map[city.region] || "gb";
+  }
+  return `flags/${code}.svg`;
+}
+
+function applyChrome() {
+  const theme = state.settings.theme;
+  document.documentElement.style.setProperty("--theme", theme);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme);
+  document.body.classList.toggle("timebar-off", !state.settings.timeBar);
+  document.body.classList.toggle("timebar-left", state.settings.timeBar && state.settings.timeBarPosition === "left");
+  document.body.classList.toggle("timebar-right", state.settings.timeBar && state.settings.timeBarPosition !== "left");
+  const planeScheme = state.settings.planeScheme === "blue-on-white" ? "blue-on-white" : "white-on-blue";
+  state.settings.planeScheme = planeScheme;
+  document.body.classList.toggle("plane-white-on-blue", planeScheme === "white-on-blue");
+  document.body.classList.toggle("plane-blue-on-white", planeScheme === "blue-on-white");
+  document.body.classList.toggle("night-bg", !!state.settings.nightBackground);
+  $("pager").classList.toggle("show-globe", state.showGlobe);
+  $("btn-now").classList.toggle("active", state.live && state.offsetHours === 0);
+  if (state.globe) {
+    state.globe.setTheme(theme);
+    state.globe.setDayLight(state.settings.globeDay);
+    state.globe.setInstant(displayedMs());
+  }
+  if (state.settingsGlobe) {
+    state.settingsGlobe.setTheme(theme);
+    state.settingsGlobe.setDayLight(state.settings.globeDay);
+    state.settingsGlobe.setInstant(displayedMs());
+  }
+}
+
+function planeSvg() {
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>`;
+}
+
+function hourSvg() {
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.4v5.1l3.2 1.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function sunSvg() {
+  const rays = Array.from({ length: 8 }, (_, i) =>
+    `<rect x="10.55" y="1.15" width="2.9" height="3.55" rx="1.45" fill="currentColor" transform="rotate(${i * 45} 12 12)"/>`
+  ).join("");
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5.9" fill="currentColor"/>${rays}</svg>`;
+}
+
+function moonSvg(ms, lat) {
+  const { phase, illumination, waxing } = moonPhase(ms);
+  const southern = lat < 0;
+  const litOnRight = southern ? !waxing : waxing;
+  const r = 9.2;
+  const cx = 12;
+  const cy = 12;
+  const name = moonPhaseName(phase);
+  let lit = "";
+  if (illumination >= 0.985) {
+    lit = `<circle class="moon-lit" cx="${cx}" cy="${cy}" r="${r}"/>`;
+  } else if (illumination > 0.015) {
+    const rx = Math.max(0.15, Math.abs(1 - 2 * illumination) * r);
+    const crescent = illumination < 0.5;
+    const limbSweep = litOnRight ? 1 : 0;
+    const termSweep = litOnRight ? (crescent ? 0 : 1) : (crescent ? 1 : 0);
+    lit = `<path class="moon-lit" d="M ${cx} ${cy - r} A ${r} ${r} 0 0 ${limbSweep} ${cx} ${cy + r} A ${rx.toFixed(2)} ${r} 0 0 ${termSweep} ${cx} ${cy - r} Z"/>`;
+  }
+  return `<svg viewBox="0 0 24 24" aria-hidden="true" data-phase="${phase.toFixed(3)}" data-illum="${illumination.toFixed(3)}" data-south="${southern ? "1" : "0"}" data-phase-name="${name}"><circle class="moon-dark" cx="${cx}" cy="${cy}" r="${r}"/>${lit}</svg>`;
+}
+
+function renderTimeBar() {
+  const track = $("timebar-track");
+  const parts = zonedParts(displayedMs(), localZone());
+  const marks = [];
+  const planeMode = state.settings.timeBarIcon !== "hour";
+  const step = planeMode ? 2 : 1;
+  for (let i = -6; i <= 6; i += step) {
+    const hour = (parts.hour + i + 24) % 24;
+    if (planeMode) {
+      marks.push(`<div class="timebar-mark">${planeSvg()}</div>`);
+    } else {
+      marks.push(`<div class="timebar-mark">${String(hour).padStart(2, "0")}</div>`);
+    }
+  }
+  track.innerHTML = marks.join("");
+}
+
+function dstChip(ms, tz) {
+  const change = upcomingDstChange(ms, tz);
+  if (!change) return "";
+  const when = zonedParts(change.at, tz);
+  const dir = change.to > change.from ? "forward" : "back";
+  return `<span class="chip dst">Clocks ${dir} ${when.day}/${when.month}</span>`;
+}
+
+function rowHtml(city, { local = false, liveParts }) {
+  const ms = displayedMs();
+  const parts = zonedParts(ms, city.tz);
+  const night = isNightAt(ms, city.lat, city.lon);
+  const work = isWorkingHours(parts);
+  const baseParts = zonedParts(liveBaseMs(), city.tz);
+  const dateShift = !sameYmd(parts, baseParts);
+  const diff = local ? "" : formatDiff(diffHours(ms, localZone(), city.tz));
+  const flags = state.settings.showFlags && city.cc
+    ? `<img class="flag" alt="" src="${flagSrc(city)}" />`
+    : "";
+  const title = local ? "Current Local Time" : city.name;
+  const nameHtml = local ? "Current Local<br>Time" : city.name;
+  const subtitle = local
+    ? city.region || "On my device"
+    : city.region;
+  const rowId = local ? 0 : city.id;
+  const overlapSelected = !state.sharing && state.overlapIds.includes(rowId);
+  const shareCheck = state.sharing
+    ? `<button type="button" class="share-check ${state.shareIds.includes(rowId) ? "on" : ""}" data-share-id="${rowId}" aria-label="${state.shareIds.includes(rowId) ? "Deselect" : "Select"} ${title}" aria-pressed="${state.shareIds.includes(rowId) ? "true" : "false"}">${state.shareIds.includes(rowId) ? "✓" : ""}</button>`
+    : "";
+  const article = `
+    <article class="row ${local ? "local" : ""} ${night ? "night" : ""} ${dateShift ? "date-shift" : ""} ${state.sharing ? "sharing" : ""} ${overlapSelected ? "overlap-selected" : ""}" data-id="${rowId}" data-tz="${city.tz}" aria-pressed="${overlapSelected ? "true" : "false"}">
+      ${shareCheck}
+      <div class="row-main">
+        <div class="city-line">${flags}<div class="city-name">${nameHtml}</div></div>
+        <div class="muted">${subtitle}</div>
+        <div class="date">${formatDateLine(parts)}</div>
+        <div class="meta-line">
+          ${diff ? `<span class="chip diff">${diff}</span>` : ""}
+          ${work ? `<span class="chip work">Working hours</span>` : ""}
+          ${dstChip(ms, city.tz)}
+        </div>
+      </div>
+      <div class="row-side">
+        <button type="button" class="time" data-edit-time="${city.id}" data-tz="${city.tz}" data-name="${title}">${formatTime(parts)}</button>
+        ${state.settings.showSunMoon ? `<div class="sunmoon" aria-label="${night ? moonPhaseName(moonPhase(ms).phase) : "Day"}">${night ? moonSvg(ms, city.lat) : sunSvg()}</div>` : ""}
+      </div>
+    </article>
+  `;
+  if (!state.editing) return article;
+  if (local) {
+    return `
+      <div class="row-shell local-shell" data-shell="0">
+        <div class="row-slide">
+          ${article}
+          <span class="handle handle-spacer" aria-hidden="true"></span>
+        </div>
+      </div>
+    `;
+  }
+  const open = state.openDeleteId === city.id;
+  const animate = state.deleteAnimId === city.id;
+  return `
+    <div class="row-shell ${open ? "delete-open" : ""} ${animate ? "animate" : ""}" data-shell="${city.id}">
+      <button type="button" class="del" data-del="${city.id}" aria-label="${open ? "Close delete" : "Delete"}" aria-expanded="${open ? "true" : "false"}"><span class="del-bar"></span></button>
+      <div class="row-slide">
+        ${article}
+        <button type="button" class="handle" data-handle="${city.id}" aria-label="Reorder">≡</button>
+      </div>
+      <button type="button" class="row-delete-btn" data-confirm-del="${city.id}">Delete</button>
+    </div>
+  `;
+}
+
+function pruneOverlapIds() {
+  const allowed = new Set([0, ...state.cityIds]);
+  state.overlapIds = state.overlapIds.filter((id) => allowed.has(id));
+}
+
+function overlapCities() {
+  pruneOverlapIds();
+  if (!state.overlapIds.length) return [];
+  return state.overlapIds
+    .map((id) => {
+      const city = id === 0 ? localCity() : cityById(id);
+      return city ? { id, city } : null;
+    })
+    .filter(Boolean);
+}
+
+function overlapHourLabel(hour) {
+  return `${String(hour).padStart(2, "0")}:00`;
+}
+
+function overlapResult() {
+  const ms = displayedMs();
+  const zone = localZone();
+  const cities = overlapCities();
+  const scoped = state.overlapIds.length > 0;
+  if (!cities.length) return null;
+  const start = zonedParts(ms, zone);
+  const dayStart = zonedTimeToUtc(zone, start.year, start.month, start.day, 0, 0);
+  let best = { count: -1, from: null, to: null };
+  let run = null;
+  for (let h = 0; h < 24; h += 1) {
+    const t = dayStart + h * 3600000 + 30 * 60000;
+    const count = cities.filter((entry) => isWorkingHours(zonedParts(t, entry.city.tz))).length;
+    if (count > best.count) best = { count, from: h, to: h + 1 };
+    else if (count === best.count && best.to === h) best.to = h + 1;
+    if (count === cities.length) {
+      if (!run) run = { from: h, to: h + 1 };
+      else if (run.to === h) run.to = h + 1;
+    }
+  }
+  const window = run || (best.count > 0 ? best : null);
+  return { cities, scoped, zone, dayStart, best, run, window, start };
+}
+
+function overlapText() {
+  if (!state.overlapIds.length) return "";
+  const result = overlapResult();
+  if (!result) return "";
+  const { cities, zone, best, run } = result;
+  if (run) {
+    return `Best overlap: ${overlapHourLabel(run.from)}–${overlapHourLabel(run.to)} ${zoneCityName(zone)} is working time in every selected city.`;
+  }
+  if (best.count <= 0) return "No working-hours overlap today across the selected cities.";
+  return `Best overlap: ${overlapHourLabel(best.from)}–${overlapHourLabel(best.to)} ${zoneCityName(zone)} covers ${best.count} of ${cities.length} selected cities.`;
+}
+
+function dayPeriod(hour) {
+  if (hour < 12) return "morning";
+  if (hour < 18) return "afternoon";
+  return "evening";
+}
+
+function workingSegments(city, dayStart) {
+  const segments = [];
+  let open = null;
+  const steps = 24 * 4;
+  for (let i = 0; i <= steps; i += 1) {
+    const t = dayStart + (i * 15 * 60000);
+    const working = i < steps && isWorkingHours(zonedParts(t, city.tz));
+    if (working && open == null) open = i / steps;
+    if (!working && open != null) {
+      segments.push({ from: open, to: i / steps });
+      open = null;
+    }
+  }
+  return segments;
+}
+
+function overlapCityTitle(entry) {
+  return entry.id === 0 ? "Current Local Time" : entry.city.name;
+}
+
+function scrubClock(minutes) {
+  const clamped = Math.max(0, Math.min(1439, Math.round(minutes)));
+  const hour = Math.floor(clamped / 60);
+  const minute = clamped % 60;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function overlapScrubMs() {
+  return state.overlapDayStart + state.overlapScrubMin * 60000;
+}
+
+function overlapRowWhen(city) {
+  const parts = zonedParts(overlapScrubMs(), city.tz);
+  return `${formatTime(parts)} · ${dayPeriod(parts.hour)}`;
+}
+
+function syncOverlapScrub() {
+  const scrub = $("overlap-scrub");
+  if (!scrub) return;
+  const pct = (state.overlapScrubMin / 1440) * 100;
+  scrub.style.left = `${pct.toFixed(3)}%`;
+  scrub.querySelector(".overlap-scrub-time").textContent = scrubClock(state.overlapScrubMin);
+  scrub.classList.toggle("near-start", state.overlapScrubMin < 90);
+  scrub.classList.toggle("near-end", state.overlapScrubMin > 1350);
+  const result = overlapResult();
+  if (!result) return;
+  for (const entry of result.cities) {
+    const label = document.querySelector(`.overlap-city[data-overlap-id="${entry.id}"] .overlap-city-head span`);
+    if (label) label.textContent = overlapRowWhen(entry.city);
+  }
+}
+
+function setOverlapScrubFromClientX(clientX) {
+  const plot = $("overlap-plot");
+  if (!plot) return;
+  const rect = plot.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  state.overlapScrubMin = Math.round(ratio * 1439);
+  syncOverlapScrub();
+}
+
+function renderOverlapSheet() {
+  const result = overlapResult();
+  const body = $("overlap-body");
+  if (!result) {
+    body.innerHTML = `<p class="overlap-empty">Add a city to see the best overlap.</p>`;
+    return;
+  }
+  const { cities, scoped, zone, dayStart, window } = result;
+  state.overlapDayStart = dayStart;
+  const zoneName = zoneCityName(zone);
+  const summary = overlapText();
+  const rows = cities.map((entry) => {
+    const city = entry.city;
+    const title = overlapCityTitle(entry);
+    const work = workingSegments(city, dayStart)
+      .map((seg) => `<span class="overlap-work" style="left:${(seg.from * 100).toFixed(2)}%;width:${((seg.to - seg.from) * 100).toFixed(2)}%"></span>`)
+      .join("");
+    const band = window
+      ? `<span class="overlap-band" style="left:${((window.from / 24) * 100).toFixed(2)}%;width:${(((window.to - window.from) / 24) * 100).toFixed(2)}%"></span>`
+      : "";
+    return `
+      <div class="overlap-city" data-overlap-id="${entry.id}" data-tz="${city.tz}">
+        <div class="overlap-city-head">
+          <strong>${title}</strong>
+          <span>${overlapRowWhen(city)}</span>
+        </div>
+        <div class="overlap-bar" aria-hidden="true">${work}${band}</div>
+      </div>
+    `;
+  }).join("");
+  const pct = (state.overlapScrubMin / 1440) * 100;
+  body.innerHTML = `
+    <p class="overlap-summary">${summary}</p>
+    <p class="overlap-note">${scoped ? "Selected cities" : "Every city on the list"} · bars use ${zoneName} time · working hours 08:00–17:00 on weekdays · drag the line to compare times</p>
+    <div class="overlap-chart">
+      <div class="overlap-plot" id="overlap-plot">
+        ${rows}
+        <div class="overlap-scrub" id="overlap-scrub" style="left:${pct.toFixed(3)}%">
+          <span class="overlap-scrub-time">${scrubClock(state.overlapScrubMin)}</span>
+          <span class="overlap-scrub-line"></span>
+        </div>
+      </div>
+      <div class="overlap-scale"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+    </div>
+    <div class="overlap-legend">
+      <span><i class="legend-work"></i>Working hours</span>
+      <span><i class="legend-band"></i>Best overlap</span>
+    </div>
+  `;
+  syncOverlapScrub();
+}
+
+function openOverlapSheet() {
+  const parts = zonedParts(displayedMs(), localZone());
+  state.overlapScrubMin = parts.hour * 60 + parts.minute;
+  renderOverlapSheet();
+  $("sheet-overlap").hidden = false;
+}
+
+function closeOverlapSheet() {
+  $("sheet-overlap").hidden = true;
+}
+
+function toggleOverlapId(id) {
+  if (state.overlapIds.includes(id)) state.overlapIds = state.overlapIds.filter((x) => x !== id);
+  else state.overlapIds = [...state.overlapIds, id];
+  renderList();
+}
+
+function renderList() {
+  const local = localCity();
+  const liveParts = zonedParts(displayedMs(), local.tz);
+  const rows = [rowHtml(local, { local: true, liveParts })];
+  for (const id of state.cityIds) {
+    const city = cityById(id);
+    if (city) rows.push(rowHtml(city, { liveParts }));
+  }
+  $("city-list").innerHTML = rows.join("");
+  const overlap = overlapText();
+  $("overlap").hidden = !overlap;
+  $("overlap").textContent = overlap;
+  renderTimeBar();
+  updateGlobeReadout();
+}
+
+function updateGlobeReadout() {
+  const zone = localZone();
+  const parts = zonedParts(displayedMs(), zone);
+  $("globe-local-label").textContent = zoneCityName(zone);
+  $("globe-local-time").textContent = formatTime(parts);
+  $("globe-slider").value = String(parts.hour * 60 + parts.minute);
+  if (state.globe) state.globe.setInstant(displayedMs());
+  if (state.lastHit && !$("zone-card").hidden) showZoneCard(state.lastHit);
+}
+
+function toast(message) {
+  const el = $("toast");
+  el.hidden = false;
+  el.textContent = message;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => {
+    el.hidden = true;
+  }, 2200);
+}
+
+function shareLine() {
+  const ms = displayedMs();
+  const bits = [];
+  const local = localCity();
+  if (state.shareIds.includes(0) || state.shareIds.includes(local.id)) {
+    bits.push(`${formatTime(zonedParts(ms, local.tz))} ${local.region || local.name}`);
+  }
+  for (const id of state.cityIds) {
+    if (!state.shareIds.includes(id)) continue;
+    const city = cityById(id);
+    if (!city) continue;
+    bits.push(`${formatTime(zonedParts(ms, city.tz))} ${city.name}`);
+  }
+  return bits.join(" = ");
+}
+
+function syncShareChrome() {
+  $("btn-edit").textContent = state.sharing ? "Cancel" : state.editing ? "Done" : "Edit";
+  $("btn-share").classList.toggle("share-confirm", state.sharing);
+  $("btn-share").setAttribute("aria-label", state.sharing ? "Copy selected times" : "Share time");
+}
+
+function enterShareMode() {
+  state.sharing = true;
+  state.editing = false;
+  state.openDeleteId = null;
+  state.deleteAnimId = null;
+  state.shareIds = [0];
+  syncShareChrome();
+  renderList();
+}
+
+function exitShareMode() {
+  state.sharing = false;
+  state.shareIds = [];
+  syncShareChrome();
+  renderList();
+}
+
+function toggleShareId(id) {
+  if (state.shareIds.includes(id)) state.shareIds = state.shareIds.filter((x) => x !== id);
+  else state.shareIds = [...state.shareIds, id];
+  renderList();
+}
+
+async function shareTime() {
+  if (!state.sharing) {
+    enterShareMode();
+    return;
+  }
+  if (!state.shareIds.length) {
+    toast("Select at least one city");
+    return;
+  }
+  const line = shareLine();
+  try {
+    await navigator.clipboard.writeText(line);
+    toast("Copied: " + line);
+  } catch {
+    toast(line);
+  }
+  exitShareMode();
+}
+
+function openEditor(cityId, tz, name) {
+  const city = cityId ? cityById(cityId) : localCity();
+  const zone = tz || city?.tz || localZone();
+  const parts = zonedParts(displayedMs(), zone);
+  $("editor-title").textContent = "Set time";
+  $("editor-place").textContent = `${name || city?.name || "Local"} · ${zone}`;
+  $("editor-date").value = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
+  $("editor-time").value = `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+  $("time-editor").hidden = false;
+  $("time-editor").dataset.tz = zone;
+  $("editor-time").focus();
+  $("editor-time").select();
+}
+
+function timeDigits(value) {
+  return String(value || "").replace(/\D/g, "").slice(0, 4);
+}
+
+function formatTypedTime(value) {
+  const digits = timeDigits(value);
+  if (digits.length <= 2) return digits;
+  return `${digits.slice(0, 2)}:${digits.slice(2)}`;
+}
+
+function parseTypedTime(value) {
+  const digits = timeDigits(value);
+  if (digits.length === 4) {
+    return { hour: Number(digits.slice(0, 2)), minute: Number(digits.slice(2)) };
+  }
+  if (digits.length === 3) {
+    return { hour: Number(digits.slice(0, 1)), minute: Number(digits.slice(1)) };
+  }
+  if (digits.length >= 1) {
+    return { hour: Number(digits), minute: 0 };
+  }
+  return null;
+}
+
+function applyEditor() {
+  const zone = $("time-editor").dataset.tz;
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec($("editor-date").value.trim());
+  if (!dateMatch) {
+    toast("Use the date as yyyy-MM-dd");
+    return;
+  }
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  const typed = parseTypedTime($("editor-time").value);
+  if (!typed || typed.hour > 23 || typed.minute > 59) {
+    toast("Type the time as 2000 for 20:00");
+    $("editor-time").focus();
+    return;
+  }
+  $("editor-time").value = `${String(typed.hour).padStart(2, "0")}:${String(typed.minute).padStart(2, "0")}`;
+  state.pinnedMs = zonedTimeToUtc(zone, year, month, day, typed.hour, typed.minute);
+  state.live = false;
+  state.offsetHours = 0;
+  $("time-editor").hidden = true;
+  applyChrome();
+  renderList();
+}
+
+function resetToNow() {
+  state.live = true;
+  state.offsetHours = 0;
+  state.pinnedMs = Date.now();
+  applyChrome();
+  renderList();
+}
+
+function setLocalMinutes(totalMinutes) {
+  const zone = localZone();
+  const parts = zonedParts(displayedMs(), zone);
+  const hour = Math.floor(totalMinutes / 60);
+  const minute = totalMinutes % 60;
+  state.pinnedMs = zonedTimeToUtc(zone, parts.year, parts.month, parts.day, hour, minute);
+  state.live = false;
+  state.offsetHours = 0;
+  applyChrome();
+  renderList();
+}
+
+function globeDayCss(level) {
+  const scale = clampGlobeDay(level) / DEFAULT_GLOBE_DAY;
+  const r = Math.round(0.125 * scale * 255);
+  const g = Math.round(0.13 * scale * 255);
+  const b = Math.round(0.14 * scale * 255);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function globeDayLabel(level) {
+  const value = clampGlobeDay(level);
+  if (Math.abs(value - DEFAULT_GLOBE_DAY) < 0.002) return "Default dark grey";
+  if (value < DEFAULT_GLOBE_DAY) return "Darker";
+  if (Math.abs(value - LIGHT_GREY_GLOBE_DAY) < 0.002) return "Light grey";
+  return "Lighter";
+}
+
+function applyGlobeDay(level) {
+  state.settings.globeDay = clampGlobeDay(level);
+  const slider = $("set-globe-day");
+  const label = $("globe-day-label");
+  const preview = $("globe-day-preview");
+  if (slider) slider.value = String(Math.round(state.settings.globeDay * 1000));
+  if (label) label.textContent = globeDayLabel(state.settings.globeDay);
+  if (preview) preview.style.background = globeDayCss(state.settings.globeDay);
+  save();
+  applyChrome();
+}
+
+function syncSettingsPreviewGlobe() {
+  if (!state.settingsGlobe) return;
+  state.settingsGlobe.setTheme(state.settings.theme);
+  state.settingsGlobe.setDayLight(state.settings.globeDay);
+  state.settingsGlobe.setInstant(displayedMs());
+  state.settingsGlobe.resize();
+}
+
+function ensureSettingsPreviewGlobe() {
+  const canvas = $("settings-globe-canvas");
+  if (!canvas || !state.countriesGeo || !state.timezonesGeo) return;
+  if (state.settingsGlobe) {
+    syncSettingsPreviewGlobe();
+    return;
+  }
+  state.settingsGlobe = new GlobeView(canvas, {
+    countries: state.countriesGeo,
+    timezones: state.timezonesGeo,
+  });
+  state.settingsGlobe.rotX = 0.12;
+  state.settingsGlobe.rotY = 0.95;
+  state.settingsGlobe.applyRotation();
+  syncSettingsPreviewGlobe();
+}
+
+function showSettingsGlobePreview() {
+  const panel = $("settings-globe-preview");
+  if (!panel) return;
+  panel.hidden = false;
+  ensureSettingsPreviewGlobe();
+  requestAnimationFrame(() => syncSettingsPreviewGlobe());
+}
+
+function hideSettingsGlobePreview() {
+  const panel = $("settings-globe-preview");
+  if (panel) panel.hidden = true;
+}
+
+function resetSettings() {
+  state.settings = { ...DEFAULT_SETTINGS };
+  save();
+  applyChrome();
+  renderList();
+  renderSettings();
+  hideSettingsGlobePreview();
+}
+
+function renderSettings() {
+  const s = state.settings;
+  const fixed = cityById(s.fixedCityId);
+  $("settings-body").innerHTML = `
+    <div class="set-group">
+      <div class="set-row"><span>Theme Color</span><small id="theme-hex">${s.theme}</small></div>
+      <div class="theme-preview"></div>
+      <div class="swatches">
+        ${PRESET_COLORS.map((c) => `<button type="button" class="swatch" data-color="${c}" style="background:${c}"></button>`).join("")}
+      </div>
+      <div class="mixer">
+        <div class="colour-wheel-wrap">
+          <span>Colour wheel</span>
+          <canvas id="colour-wheel" class="colour-wheel" width="440" height="440" aria-label="Colour wheel"></canvas>
+        </div>
+        <p class="mixer-fine">Fine adjustment</p>
+        <label>Hue <input id="theme-h" type="range" min="0" max="360" value="210" /></label>
+        <label>Saturation <input id="theme-s" type="range" min="0" max="100" value="100" /></label>
+        <label>Lightness <input id="theme-l" type="range" min="10" max="80" value="55" /></label>
+      </div>
+    </div>
+    <div class="set-group">
+      <div class="set-row"><span>Time Bar<small>Display</small></span><input id="set-timebar" type="checkbox" ${s.timeBar ? "checked" : ""} /></div>
+      <div class="set-row"><span>Position</span>
+        <select id="set-pos"><option value="right" ${s.timeBarPosition === "right" ? "selected" : ""}>Right</option><option value="left" ${s.timeBarPosition === "left" ? "selected" : ""}>Left</option></select>
+      </div>
+      <div class="set-row"><span>Icon</span>
+        <div class="icon-picker" role="radiogroup" aria-label="Time bar icon">
+          <button type="button" class="icon-choice ${s.timeBarIcon !== "hour" ? "selected" : ""}" data-icon="plane" role="radio" aria-checked="${s.timeBarIcon !== "hour"}" aria-label="Airplane">${planeSvg()}</button>
+          <button type="button" class="icon-choice ${s.timeBarIcon === "hour" ? "selected" : ""}" data-icon="hour" role="radio" aria-checked="${s.timeBarIcon === "hour"}" aria-label="Hour">${hourSvg()}</button>
+        </div>
+      </div>
+      <div class="set-row"><span>Aeroplane colours<small>Same scheme on the time bar and here</small></span></div>
+      <div class="plane-scheme-picker" role="radiogroup" aria-label="Aeroplane colours">
+        <button type="button" class="plane-scheme-choice ${s.planeScheme !== "blue-on-white" ? "selected" : ""}" data-plane-scheme="white-on-blue" role="radio" aria-checked="${s.planeScheme !== "blue-on-white"}">
+          <span class="plane-scheme-swatch white-on-blue">${planeSvg()}</span>
+          <span>White on blue</span>
+        </button>
+        <button type="button" class="plane-scheme-choice ${s.planeScheme === "blue-on-white" ? "selected" : ""}" data-plane-scheme="blue-on-white" role="radio" aria-checked="${s.planeScheme === "blue-on-white"}">
+          <span class="plane-scheme-swatch blue-on-white">${planeSvg()}</span>
+          <span>Blue on white</span>
+        </button>
+      </div>
+    </div>
+    <div class="set-group">
+      <div class="set-row"><span>Globe daytime<small>Dark grey is the default</small></span><small id="globe-day-label">${globeDayLabel(s.globeDay)}</small></div>
+      <div class="mixer">
+        <label>Daytime brightness
+          <input id="set-globe-day" type="range" min="${Math.round(GLOBE_DAY_MIN * 1000)}" max="${Math.round(GLOBE_DAY_MAX * 1000)}" step="1" value="${Math.round(clampGlobeDay(s.globeDay) * 1000)}" />
+        </label>
+        <div class="globe-day-preview" id="globe-day-preview" style="background:${globeDayCss(s.globeDay)}"></div>
+        <div class="globe-day-presets">
+          <button type="button" class="globe-day-preset ${Math.abs(clampGlobeDay(s.globeDay) - DEFAULT_GLOBE_DAY) < 0.002 ? "selected" : ""}" data-globe-day="${DEFAULT_GLOBE_DAY}">Dark grey</button>
+          <button type="button" class="globe-day-preset ${Math.abs(clampGlobeDay(s.globeDay) - LIGHT_GREY_GLOBE_DAY) < 0.002 ? "selected" : ""}" id="btn-globe-day-light" data-globe-day="${LIGHT_GREY_GLOBE_DAY}">Light grey</button>
+        </div>
+      </div>
+    </div>
+    <div class="set-group">
+      <div class="set-row"><span>Time<small>Time Format</small></span><span>24-Hour Time</span></div>
+      <div class="set-row"><span>Background Color of Nighttime</span><input id="set-night" type="checkbox" ${s.nightBackground ? "checked" : ""} /></div>
+      <div class="set-row"><span>Show country flags</span><input id="set-flags" type="checkbox" ${s.showFlags ? "checked" : ""} /></div>
+      <div class="set-row"><span>Sun and moon icons<small>Show under each time</small></span><input id="set-sunmoon" type="checkbox" ${s.showSunMoon !== false ? "checked" : ""} /></div>
+      <div class="set-row"><span>Fixed City<small>Keep one city as the local reference</small></span><input id="set-fixed" type="checkbox" ${s.fixedCity ? "checked" : ""} /></div>
+      <div class="set-row"><span>Fixed city name</span>
+        <select id="set-fixed-city">
+          ${[cityById(108410), ...state.cityIds.map(cityById)].filter(Boolean).filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i).map((c) => `<option value="${c.id}" ${s.fixedCityId === c.id ? "selected" : ""}>${c.name}</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="set-group">
+      <div class="set-row"><span>Works offline after it is added to the Home Screen, including the globe.</span></div>
+      <div class="set-row">
+        <button type="button" id="btn-reset-settings" class="reset-settings">Reset settings</button>
+      </div>
+    </div>
+  `;
+  syncMixerFromTheme();
+}
+
+function hexToHsl(hex) {
+  const n = hex.replace("#", "");
+  const r = parseInt(n.slice(0, 2), 16) / 255;
+  const g = parseInt(n.slice(2, 4), 16) / 255;
+  const b = parseInt(n.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  let h = 0;
+  let s = 0;
+  const l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+      case g: h = (b - r) / d + 2; break;
+      default: h = (r - g) / d + 4;
+    }
+    h *= 60;
+  }
+  return { h, s: s * 100, l: l * 100 };
+}
+
+function hslToHex(h, s, l) {
+  s /= 100;
+  l /= 100;
+  const k = (n) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  const to = (x) => Math.round(255 * x).toString(16).padStart(2, "0");
+  return `#${to(f(0))}${to(f(8))}${to(f(4))}`;
+}
+
+function syncMixerFromTheme() {
+  const hsl = hexToHsl(state.settings.theme);
+  const hue = Math.round(hsl.h) % 360;
+  if ($("theme-h")) $("theme-h").value = String(hue);
+  if ($("theme-s")) $("theme-s").value = String(Math.round(hsl.s));
+  if ($("theme-l")) $("theme-l").value = String(Math.round(hsl.l));
+  if ($("theme-hex")) $("theme-hex").textContent = state.settings.theme;
+  drawColourWheel();
+}
+
+let wheelCache = { light: null, image: null };
+
+function drawColourWheel() {
+  const canvas = $("colour-wheel");
+  if (!canvas) return;
+  const size = canvas.width;
+  const ctx = canvas.getContext("2d");
+  const cx = size / 2;
+  const cy = size / 2;
+  const radius = size / 2 - 4;
+  const light = Number($("theme-l")?.value || 55);
+  if (!wheelCache.image || wheelCache.light !== light) {
+    const image = ctx.createImageData(size, size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const dx = x - cx;
+        const dy = y - cy;
+        const dist = Math.hypot(dx, dy);
+        const i = (y * size + x) * 4;
+        if (dist > radius) {
+          image.data[i + 3] = 0;
+          continue;
+        }
+        let hue = (Math.atan2(dy, dx) * 180) / Math.PI;
+        if (hue < 0) hue += 360;
+        const sat = Math.min(100, (dist / radius) * 100);
+        const hex = hslToHex(hue, sat, light).slice(1);
+        image.data[i] = parseInt(hex.slice(0, 2), 16);
+        image.data[i + 1] = parseInt(hex.slice(2, 4), 16);
+        image.data[i + 2] = parseInt(hex.slice(4, 6), 16);
+        image.data[i + 3] = 255;
+      }
+    }
+    wheelCache = { light, image };
+  }
+  ctx.putImageData(wheelCache.image, 0, 0);
+  const hsl = hexToHsl(state.settings.theme);
+  const angle = (hsl.h * Math.PI) / 180;
+  const markerR = (Math.max(0, Math.min(100, hsl.s)) / 100) * radius;
+  const mx = cx + Math.cos(angle) * markerR;
+  const my = cy + Math.sin(angle) * markerR;
+  ctx.beginPath();
+  ctx.arc(mx, my, 11, 0, Math.PI * 2);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(mx, my, 11, 0, Math.PI * 2);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(0,0,0,0.45)";
+  ctx.stroke();
+}
+
+function setTheme(hex) {
+  state.settings.theme = hex;
+  save();
+  applyChrome();
+  if (!$("sheet-settings").hidden) syncMixerFromTheme();
+  else renderSettings();
+}
+
+function applyWheelPointer(canvas, clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const x = ((clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
+  const y = ((clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  const radius = canvas.width / 2 - 4;
+  const dx = x - cx;
+  const dy = y - cy;
+  const dist = Math.hypot(dx, dy);
+  let hue = (Math.atan2(dy, dx) * 180) / Math.PI;
+  if (hue < 0) hue += 360;
+  const sat = Math.max(0, Math.min(100, (Math.min(dist, radius) / radius) * 100));
+  const light = Number($("theme-l")?.value || 55);
+  setTheme(hslToHex(hue, sat, light));
+}
+
+function sortedCities() {
+  return [...state.cities].sort((a, b) => a.name.localeCompare(b.name, "en"));
+}
+
+function cityMatches(city, q) {
+  if (!q) return true;
+  const hay = [city.name, city.region, city.tz, city.cc, ...(city.aliases || [])].join(" ").toLowerCase();
+  return hay.includes(q);
+}
+
+function renderPicker() {
+  const q = $("city-search").value.trim().toLowerCase();
+  const letter = state.pickLetter;
+  const list = $("city-pick-list");
+  const cities = sortedCities().filter((c) => {
+    if (!cityMatches(c, q)) return false;
+    if (!q && letter) return c.name.toUpperCase().startsWith(letter);
+    return true;
+  });
+  if (q) {
+    cities.sort((a, b) => {
+      const score = (c) => {
+        const name = c.name.toLowerCase();
+        if (name === q) return 0;
+        if (name.startsWith(q)) return 1;
+        if (name.includes(q)) return 2;
+        if ((c.aliases || []).some((alias) => alias.toLowerCase().includes(q))) return 3;
+        return 4;
+      };
+      return score(a) - score(b) || b.pop - a.pop;
+    });
+  }
+  const slice = cities.slice(0, 400);
+  list.innerHTML = slice
+    .map(
+      (c) => `<button type="button" class="pick-row" data-add="${c.id}"><strong>${c.name}</strong><span>${c.region} · ${c.tz}</span></button>`
+    )
+    .join("") || `<div class="pick-row"><span>No cities match.</span></div>`;
+}
+
+function renderAz() {
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+  $("az-rail").innerHTML = letters.map((L) => `<button type="button" data-letter="${L}">${L}</button>`).join("");
+}
+
+function countryNameFromFeature(feature) {
+  if (!feature) return "Open ocean";
+  const iso = feature.properties.ISO_A2_EH || feature.properties.ISO_A2;
+  if (iso && iso !== "-99" && state.meta.countries[iso]) return state.meta.countries[iso].name;
+  return feature.properties.NAME || feature.properties.ADMIN || "Unknown";
+}
+
+function countryIsoFromFeature(feature) {
+  if (!feature) return "";
+  const iso = feature.properties.ISO_A2_EH || feature.properties.ISO_A2;
+  if (!iso || iso === "-99") return "";
+  return iso;
+}
+
+function countryPopFromFeature(feature) {
+  if (!feature) return null;
+  const iso = countryIsoFromFeature(feature);
+  if (iso && state.meta.countries[iso]?.population) return state.meta.countries[iso].population;
+  return feature.properties.POP_EST || null;
+}
+
+function majorCitiesForCountry(feature, limit = 5) {
+  const iso = countryIsoFromFeature(feature);
+  if (!iso) return [];
+  return state.cities
+    .filter((city) => city.cc === iso && city.pop > 0)
+    .sort((a, b) => b.pop - a.pop || a.name.localeCompare(b.name, "en"))
+    .slice(0, limit);
+}
+
+function oceanTimeZone(lon) {
+  let offset = Math.round(lon / 15);
+  offset = Math.max(-12, Math.min(12, offset));
+  if (offset === 0) return "Etc/UTC";
+  // Etc/GMT signs are reversed: UTC+3 is Etc/GMT-3.
+  return `Etc/GMT${offset > 0 ? "-" : "+"}${Math.abs(offset)}`;
+}
+
+function showZoneCard(hit) {
+  const card = $("zone-card");
+  state.lastHit = hit;
+  if (!hit) {
+    card.hidden = true;
+    return;
+  }
+  const tz = hit.zone?.properties?.tzid || oceanTimeZone(hit.lon);
+  const ms = displayedMs();
+  const parts = zonedParts(ms, tz);
+  const riyadh = zonedParts(ms, "Asia/Riyadh");
+  const pop = countryPopFromFeature(hit.country);
+  const cities = majorCitiesForCountry(hit.country, 5);
+  card.hidden = false;
+  card.innerHTML = `
+    <h2>${tz}</h2>
+    <dl>
+      <dt>Country</dt><dd>${countryNameFromFeature(hit.country)}</dd>
+      <dt>Population</dt><dd>${pop ? pop.toLocaleString("en-US") : "—"}</dd>
+      <dt>Local time</dt><dd>${formatTime(parts)} · ${formatDateLine(parts)}</dd>
+      <dt>From Riyadh</dt><dd>${formatDiff(diffHours(ms, "Asia/Riyadh", tz))} · Riyadh ${formatTime(riyadh)}</dd>
+    </dl>
+    ${cities.length ? `
+      <div class="zone-cities">
+        <h3>Major cities</h3>
+        <ol>
+          ${cities.map((city) => `<li><span>${city.name}</span><span>${city.pop.toLocaleString("en-US")}</span></li>`).join("")}
+        </ol>
+      </div>
+    ` : ""}
+  `;
+}
+
+async function ensureGlobe() {
+  if (state.globe) {
+    state.globe.resize();
+    state.globe.setInstant(displayedMs());
+    return;
+  }
+  state.globe = new GlobeView($("globe-canvas"), {
+    countries: state.countriesGeo,
+    timezones: state.timezonesGeo,
+    onPick: showZoneCard,
+  });
+  state.globe.setTheme(state.settings.theme);
+  state.globe.setDayLight(state.settings.globeDay);
+  state.globe.setInstant(displayedMs());
+}
+
+function bindTimeBar() {
+  const bar = $("timebar");
+  let startY = 0;
+  let startOffset = 0;
+  bar.addEventListener("pointerdown", (e) => {
+    bar.setPointerCapture(e.pointerId);
+    startY = e.clientY;
+    startOffset = state.offsetHours;
+  });
+  bar.addEventListener("pointermove", (e) => {
+    if (!bar.hasPointerCapture(e.pointerId)) return;
+    const steps = Math.round((startY - e.clientY) / 28);
+    const next = startOffset + steps;
+    if (next !== state.offsetHours) {
+      state.offsetHours = next;
+      applyChrome();
+      renderList();
+    }
+  });
+}
+
+function bindOverlapScrub() {
+  const body = $("overlap-body");
+  let dragging = false;
+  body.addEventListener("pointerdown", (e) => {
+    if ($("sheet-overlap").hidden || !e.target.closest("#overlap-plot")) return;
+    dragging = true;
+    body.setPointerCapture?.(e.pointerId);
+    setOverlapScrubFromClientX(e.clientX);
+    e.preventDefault();
+  });
+  body.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    setOverlapScrubFromClientX(e.clientX);
+  });
+  const stop = () => {
+    dragging = false;
+  };
+  body.addEventListener("pointerup", stop);
+  body.addEventListener("pointercancel", stop);
+}
+
+function bindListInteractions() {
+  $("city-list").addEventListener("click", (e) => {
+    if (state.sharing) {
+      const row = e.target.closest(".row[data-id]");
+      if (!row) return;
+      toggleShareId(Number(row.dataset.id));
+      return;
+    }
+    const del = e.target.closest("[data-del]");
+    if (del) {
+      const id = Number(del.dataset.del);
+      state.deleteAnimId = id;
+      state.openDeleteId = state.openDeleteId === id ? null : id;
+      renderList();
+      return;
+    }
+    const confirm = e.target.closest("[data-confirm-del]");
+    if (confirm) {
+      const id = Number(confirm.dataset.confirmDel);
+      state.cityIds = state.cityIds.filter((x) => x !== id);
+      state.overlapIds = state.overlapIds.filter((x) => x !== id);
+      state.openDeleteId = null;
+      state.deleteAnimId = null;
+      save();
+      renderList();
+      return;
+    }
+    if (state.openDeleteId) {
+      state.deleteAnimId = state.openDeleteId;
+      state.openDeleteId = null;
+      renderList();
+      return;
+    }
+    const timeBtn = e.target.closest("[data-edit-time]");
+    if (timeBtn && !state.editing) {
+      openEditor(Number(timeBtn.dataset.editTime), timeBtn.dataset.tz, timeBtn.dataset.name);
+      return;
+    }
+    if (!state.editing) {
+      const row = e.target.closest(".row[data-id]");
+      if (row) toggleOverlapId(Number(row.dataset.id));
+    }
+  });
+
+  let dragId = null;
+  $("city-list").addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest("[data-handle]");
+    if (!handle) return;
+    if (state.openDeleteId) {
+      state.openDeleteId = null;
+      state.deleteAnimId = null;
+    }
+    dragId = Number(handle.dataset.handle);
+    handle.setPointerCapture?.(e.pointerId);
+  });
+  $("city-list").addEventListener("pointermove", (e) => {
+    if (!dragId) return;
+    const row = document.elementFromPoint(e.clientX, e.clientY)?.closest(".row[data-id]");
+    if (!row) return;
+    const targetId = Number(row.dataset.id);
+    if (!targetId || targetId === dragId || targetId === 0) return;
+    const from = state.cityIds.indexOf(dragId);
+    const to = state.cityIds.indexOf(targetId);
+    if (from < 0 || to < 0 || from === to) return;
+    const next = [...state.cityIds];
+    next.splice(from, 1);
+    next.splice(to, 0, dragId);
+    state.cityIds = next;
+    renderList();
+  });
+  $("city-list").addEventListener("pointerup", () => {
+    if (!dragId) return;
+    dragId = null;
+    save();
+  });
+}
+
+function bindPagerSwipe() {
+  let x0 = null;
+  let y0 = null;
+  $("pager").addEventListener("touchstart", (e) => {
+    if (e.target.closest(".timebar, input, .sheet, .time-editor")) return;
+    x0 = e.touches[0].clientX;
+    y0 = e.touches[0].clientY;
+  }, { passive: true });
+  $("pager").addEventListener("touchend", (e) => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0;
+    const dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy)) return;
+    if (!state.showGlobe && dx < 0) {
+      state.showGlobe = true;
+      applyChrome();
+      ensureGlobe();
+    } else if (state.showGlobe && dx > 0) {
+      state.showGlobe = false;
+      applyChrome();
+    }
+  });
+}
+
+function bindUi() {
+  $("btn-edit").addEventListener("click", () => {
+    if (state.sharing) {
+      exitShareMode();
+      return;
+    }
+    state.editing = !state.editing;
+    state.openDeleteId = null;
+    state.deleteAnimId = null;
+    $("btn-edit").textContent = state.editing ? "Done" : "Edit";
+    renderList();
+  });
+  $("btn-add").addEventListener("click", () => {
+    $("sheet-add").hidden = false;
+    state.pickLetter = "A";
+    $("city-search").value = "";
+    renderPicker();
+  });
+  $("btn-add-close").addEventListener("click", () => {
+    $("sheet-add").hidden = true;
+  });
+  $("city-search").addEventListener("input", () => {
+    state.pickLetter = null;
+    renderPicker();
+  });
+  $("az-rail").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-letter]");
+    if (!btn) return;
+    state.pickLetter = btn.dataset.letter;
+    $("city-search").value = "";
+    renderPicker();
+  });
+  $("city-pick-list").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-add]");
+    if (!row) return;
+    const id = Number(row.dataset.add);
+    if (!state.cityIds.includes(id)) state.cityIds.push(id);
+    save();
+    $("sheet-add").hidden = true;
+    renderList();
+  });
+  $("btn-settings").addEventListener("click", () => {
+    renderSettings();
+    $("sheet-settings").hidden = false;
+  });
+  const closeSettings = () => {
+    hideSettingsGlobePreview();
+    $("sheet-settings").hidden = true;
+    save();
+    applyChrome();
+    renderList();
+  };
+  $("btn-settings-close").addEventListener("click", closeSettings);
+  $("btn-settings-done").addEventListener("click", closeSettings);
+  $("settings-body").addEventListener("input", (e) => {
+    if (e.target.id === "theme-h" || e.target.id === "theme-s" || e.target.id === "theme-l") {
+      setTheme(hslToHex(Number($("theme-h").value), Number($("theme-s").value), Number($("theme-l").value)));
+    }
+    if (e.target.id === "set-timebar") state.settings.timeBar = e.target.checked;
+    if (e.target.id === "set-pos") state.settings.timeBarPosition = e.target.value;
+    if (e.target.id === "set-night") state.settings.nightBackground = e.target.checked;
+    if (e.target.id === "set-flags") state.settings.showFlags = e.target.checked;
+    if (e.target.id === "set-sunmoon") state.settings.showSunMoon = e.target.checked;
+    if (e.target.id === "set-globe-day") {
+      applyGlobeDay(Number(e.target.value) / 1000);
+      if (!$("settings-globe-preview").hidden) syncSettingsPreviewGlobe();
+    }
+    if (e.target.id === "set-fixed") state.settings.fixedCity = e.target.checked;
+    if (e.target.id === "set-fixed-city") state.settings.fixedCityId = Number(e.target.value);
+    save();
+    applyChrome();
+    renderList();
+  });
+  $("settings-body").addEventListener("click", (e) => {
+    if (e.target.closest("#btn-reset-settings")) {
+      hideSettingsGlobePreview();
+      resetSettings();
+      return;
+    }
+    const swatch = e.target.closest("[data-color]");
+    if (swatch) setTheme(swatch.dataset.color);
+    const iconChoice = e.target.closest("[data-icon]");
+    if (iconChoice) {
+      state.settings.timeBarIcon = iconChoice.dataset.icon;
+      save();
+      applyChrome();
+      renderList();
+      renderSettings();
+    }
+    const planeScheme = e.target.closest("[data-plane-scheme]");
+    if (planeScheme) {
+      state.settings.planeScheme = planeScheme.dataset.planeScheme;
+      save();
+      applyChrome();
+      renderList();
+      renderSettings();
+    }
+  });
+  let wheelDragging = false;
+  let globeDayPointer = false;
+  $("settings-body").addEventListener("pointerdown", (e) => {
+    const preset = e.target.closest("[data-globe-day]");
+    if (preset) {
+      globeDayPointer = true;
+      applyGlobeDay(Number(preset.dataset.globeDay));
+      showSettingsGlobePreview();
+      preset.setPointerCapture?.(e.pointerId);
+      return;
+    }
+    if (e.target.id === "set-globe-day" || e.target.closest("#set-globe-day")) {
+      globeDayPointer = true;
+      showSettingsGlobePreview();
+    }
+    const canvas = e.target.closest("#colour-wheel");
+    if (!canvas) return;
+    wheelDragging = true;
+    canvas.setPointerCapture(e.pointerId);
+    applyWheelPointer(canvas, e.clientX, e.clientY);
+  });
+  const endGlobeDayPointer = () => {
+    if (!globeDayPointer) return;
+    globeDayPointer = false;
+    hideSettingsGlobePreview();
+    renderSettings();
+  };
+  window.addEventListener("pointerup", endGlobeDayPointer);
+  window.addEventListener("pointercancel", endGlobeDayPointer);
+  $("settings-body").addEventListener("pointermove", (e) => {
+    if (!wheelDragging) return;
+    const canvas = $("colour-wheel");
+    if (canvas) applyWheelPointer(canvas, e.clientX, e.clientY);
+  });
+  const endWheelDrag = () => {
+    wheelDragging = false;
+  };
+  $("settings-body").addEventListener("pointerup", endWheelDrag);
+  $("settings-body").addEventListener("pointercancel", endWheelDrag);
+  $("overlap").addEventListener("click", openOverlapSheet);
+  $("btn-overlap-close").addEventListener("click", closeOverlapSheet);
+  bindOverlapScrub();
+  $("btn-now").addEventListener("click", resetToNow);
+  $("btn-globe-now").addEventListener("click", resetToNow);
+  $("btn-round").addEventListener("click", () => {
+    const zone = localZone();
+    state.pinnedMs = roundToNearestHour(displayedMs(), zone);
+    state.live = false;
+    state.offsetHours = 0;
+    applyChrome();
+    renderList();
+  });
+  $("btn-share").addEventListener("click", shareTime);
+  $("btn-globe-back").addEventListener("click", () => {
+    state.showGlobe = false;
+    applyChrome();
+  });
+  $("globe-slider").addEventListener("input", (e) => {
+    setLocalMinutes(Number(e.target.value));
+  });
+  $("editor-cancel").addEventListener("click", () => {
+    $("time-editor").hidden = true;
+  });
+  $("editor-time").addEventListener("input", (e) => {
+    const formatted = formatTypedTime(e.target.value);
+    e.target.value = formatted;
+  });
+  $("editor-time").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") applyEditor();
+  });
+  $("editor-set").addEventListener("click", applyEditor);
+  bindTimeBar();
+  bindListInteractions();
+  bindPagerSwipe();
+}
+
+async function loadData() {
+  const [cities, meta, countries, timezones] = await Promise.all([
+    fetch("data/cities.json").then((r) => r.json()),
+    fetch("data/meta.json").then((r) => r.json()),
+    fetch("data/countries.json").then((r) => r.json()),
+    fetch("data/timezones.json").then((r) => r.json()),
+  ]);
+  state.cities = cities;
+  state.meta = meta;
+  state.countriesGeo = countries;
+  state.timezonesGeo = timezones;
+}
+
+async function registerSw() {
+  if (!("serviceWorker" in navigator)) return;
+  try {
+    await navigator.serviceWorker.register("sw.js");
+  } catch (err) {
+    console.warn("Service worker registration failed", err);
+  }
+}
+
+async function main() {
+  load();
+  applyChrome();
+  renderAz();
+  bindUi();
+  await loadData();
+  applyChrome();
+  renderList();
+  registerSw();
+  setInterval(() => {
+    if (state.live) {
+      state.deleteAnimId = null;
+      renderList();
+    }
+  }, 1000);
+}
+
+main();

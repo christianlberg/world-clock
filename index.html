@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="World Clock" />
+    <meta name="theme-color" content="#1a8cff" />
+    <title>World Clock</title>
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+    <link rel="icon" href="icons/favicon-32.png" />
+    <link rel="stylesheet" href="css/app.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="pager" class="pager">
+        <section id="screen-list" class="screen screen-list" aria-label="World clock list">
+          <header class="nav">
+            <button type="button" id="btn-edit" class="nav-btn">Edit</button>
+            <h1>World Clock</h1>
+            <button type="button" id="btn-add" class="nav-icon" aria-label="Add city">+</button>
+          </header>
+
+          <button type="button" id="overlap" class="overlap" hidden></button>
+
+          <div class="list-wrap">
+            <div id="timebar" class="timebar" aria-label="Time bar">
+              <div id="timebar-track" class="timebar-track"></div>
+            </div>
+            <div id="city-list" class="city-list"></div>
+          </div>
+
+          <footer class="toolbar">
+            <button type="button" id="btn-now" class="pill">Current Time</button>
+            <button type="button" id="btn-round" class="pill">Round to hour</button>
+            <button type="button" id="btn-share" class="icon-btn" aria-label="Share time">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 15V4" />
+                <path d="M8.2 7.6 12 3.8l3.8 3.8" />
+                <path d="M7 11H6.2A2.2 2.2 0 0 0 4 13.2v5.6A2.2 2.2 0 0 0 6.2 21h11.6a2.2 2.2 0 0 0 2.2-2.2v-5.6A2.2 2.2 0 0 0 17.8 11H17" />
+              </svg>
+            </button>
+            <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings">⚙</button>
+          </footer>
+        </section>
+
+        <section id="screen-globe" class="screen screen-globe" aria-label="World globe">
+          <header class="nav">
+            <button type="button" id="btn-globe-back" class="nav-btn">List</button>
+            <h1>Globe</h1>
+            <span class="nav-spacer"></span>
+          </header>
+          <div class="globe-stage">
+            <canvas id="globe-canvas"></canvas>
+            <div id="globe-hint" class="globe-hint">Drag to rotate · pinch to zoom · tap a time zone</div>
+            <aside id="zone-card" class="zone-card" hidden></aside>
+          </div>
+          <div class="globe-slider-wrap">
+            <div class="globe-time-readout">
+              <span id="globe-local-label">Local</span>
+              <strong id="globe-local-time">--:--</strong>
+            </div>
+            <div class="globe-slider-row">
+              <input id="globe-slider" type="range" min="0" max="1439" step="1" value="0" />
+              <button type="button" id="btn-globe-now" class="globe-now">Now</button>
+            </div>
+            <div class="globe-slider-scale"><span>00:00</span><span>12:00</span><span>23:59</span></div>
+          </div>
+        </section>
+      </div>
+
+      <div id="sheet-add" class="sheet" hidden>
+        <header class="nav">
+          <button type="button" id="btn-add-close" class="nav-icon" aria-label="Close">×</button>
+          <h1>City selection</h1>
+          <span class="nav-spacer"></span>
+        </header>
+        <div class="search-row">
+          <input id="city-search" type="search" placeholder="City, Country, America/New_York…" autocomplete="off" />
+        </div>
+        <div class="picker-body">
+          <div id="city-pick-list" class="pick-list"></div>
+          <nav id="az-rail" class="az-rail" aria-label="A to Z"></nav>
+        </div>
+      </div>
+
+      <div id="sheet-settings" class="sheet" hidden>
+        <header class="nav">
+          <button type="button" id="btn-settings-close" class="nav-btn">Done</button>
+          <h1>Settings</h1>
+          <button type="button" id="btn-settings-done" class="nav-icon" aria-label="Done">✓</button>
+        </header>
+        <div id="settings-body" class="settings-body"></div>
+        <div id="settings-globe-preview" class="settings-globe-preview" hidden>
+          <canvas id="settings-globe-canvas"></canvas>
+        </div>
+      </div>
+
+      <div id="sheet-overlap" class="sheet" hidden>
+        <header class="nav">
+          <button type="button" id="btn-overlap-close" class="nav-btn">Done</button>
+          <h1>Best overlap</h1>
+          <span class="nav-spacer"></span>
+        </header>
+        <div id="overlap-body" class="overlap-body"></div>
+      </div>
+
+      <div id="time-editor" class="time-editor" hidden>
+        <div class="time-editor-card">
+          <div class="time-editor-head">
+            <button type="button" id="editor-cancel" class="nav-btn">Cancel</button>
+            <strong id="editor-title">Set time</strong>
+            <button type="button" id="editor-set" class="nav-btn">Set</button>
+          </div>
+          <p id="editor-place" class="editor-place"></p>
+          <label>Date
+            <input id="editor-date" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="2026-12-23" maxlength="10" />
+          </label>
+          <label class="editor-time-label">Time
+            <input id="editor-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="20:00" maxlength="5" />
+          </label>
+        </div>
+      </div>
+
+      <div id="toast" class="toast" hidden></div>
+    </div>
+    <script type="module" src="js/app.js"></script>
+  </body>
+</html>
