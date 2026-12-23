@@ -404,20 +404,109 @@ function overlapResult() {
       else if (run.to === h) run.to = h + 1;
     }
   }
-  const window = run || (best.count > 0 ? best : null);
-  return { cities, scoped, zone, dayStart, best, run, window, start };
+  let window = run;
+  let compromise = null;
+  if (!run) {
+    compromise = compromiseWindow(cities, dayStart);
+    window = compromise;
+  }
+  return { cities, scoped, zone, dayStart, best, run, window, compromise, start };
+}
+
+function workingHourFlags(city, dayStart) {
+  const flags = [];
+  for (let h = 0; h < 24; h += 1) {
+    const t = dayStart + h * 3600000 + 30 * 60000;
+    flags.push(isWorkingHours(zonedParts(t, city.tz)));
+  }
+  return flags;
+}
+
+function hoursOutsideWorking(flags, h) {
+  if (flags[h]) return 0;
+  let best = Infinity;
+  for (let w = 0; w < 24; w += 1) {
+    if (!flags[w]) continue;
+    const late = (h - w + 24) % 24;
+    const early = (w - h + 24) % 24;
+    best = Math.min(best, late, early);
+  }
+  return best;
+}
+
+function compromiseWindow(cities, dayStart) {
+  const flags = cities.map((entry) => workingHourFlags(entry.city, dayStart));
+  if (flags.some((row) => row.every((on) => !on))) return null;
+  const outside = [];
+  for (let h = 0; h < 24; h += 1) {
+    const perCity = flags.map((row) => hoursOutsideWorking(row, h));
+    outside.push({
+      max: Math.max(...perCity),
+      total: perCity.reduce((sum, n) => sum + n, 0),
+      perCity,
+    });
+  }
+  const limit = Math.min(...outside.map((slot) => slot.max));
+  if (!Number.isFinite(limit) || limit <= 0) return null;
+  let best = null;
+  let h = 0;
+  while (h < 24) {
+    if (outside[h].max > limit) {
+      h += 1;
+      continue;
+    }
+    let end = h + 1;
+    while (end < 24 && outside[end].max <= limit) end += 1;
+    const total = outside.slice(h, end).reduce((sum, slot) => sum + slot.total, 0);
+    const length = end - h;
+    if (!best || length > best.to - best.from || (length === best.to - best.from && total < best.total)) {
+      best = { from: h, to: end, total, limit };
+    }
+    h = end;
+  }
+  if (!best) return null;
+  best.adjustments = cities.map((entry, index) => {
+    let late = 0;
+    let early = 0;
+    for (let hour = best.from; hour < best.to; hour += 1) {
+      if (flags[index][hour]) continue;
+      let nearestLate = Infinity;
+      let nearestEarly = Infinity;
+      for (let w = 0; w < 24; w += 1) {
+        if (!flags[index][w]) continue;
+        nearestLate = Math.min(nearestLate, (hour - w + 24) % 24);
+        nearestEarly = Math.min(nearestEarly, (w - hour + 24) % 24);
+      }
+      if (nearestLate <= nearestEarly) late = Math.max(late, nearestLate);
+      else early = Math.max(early, nearestEarly);
+    }
+    return { title: overlapCityTitle(entry), late, early };
+  }).filter((item) => item.late || item.early);
+  return best;
 }
 
 function overlapText() {
   if (!state.overlapIds.length) return "";
   const result = overlapResult();
   if (!result) return "";
-  const { cities, zone, best, run } = result;
+  const { zone, run, compromise } = result;
   if (run) {
     return `Best overlap: ${overlapHourLabel(run.from)}–${overlapHourLabel(run.to)} ${zoneCityName(zone)} is working time in every selected city.`;
   }
-  if (best.count <= 0) return "No working-hours overlap today across the selected cities.";
-  return `Best overlap: ${overlapHourLabel(best.from)}–${overlapHourLabel(best.to)} ${zoneCityName(zone)} covers ${best.count} of ${cities.length} selected cities.`;
+  if (!compromise) return "No working-hours overlap today across the selected cities.";
+  const bits = compromise.adjustments.map((item) => {
+    if (item.late && item.early) return `${item.title} is outside working hours`;
+    if (item.late) return `${item.title} works ${item.late} hour${item.late === 1 ? "" : "s"} late`;
+    return `${item.title} starts ${item.early} hour${item.early === 1 ? "" : "s"} early`;
+  });
+  const detail = bits.length ? `, if ${joinPhrases(bits)}` : "";
+  return `Best overlap: ${overlapHourLabel(compromise.from)}–${overlapHourLabel(compromise.to)} ${zoneCityName(zone)}${detail}.`;
+}
+
+function joinPhrases(bits) {
+  if (bits.length === 1) return bits[0];
+  if (bits.length === 2) return `${bits[0]} and ${bits[1]}`;
+  return `${bits.slice(0, -1).join(", ")} and ${bits[bits.length - 1]}`;
 }
 
 function dayPeriod(hour) {
@@ -472,9 +561,12 @@ function syncOverlapScrub() {
   scrub.classList.toggle("near-end", state.overlapScrubMin > 1350);
   const result = overlapResult();
   if (!result) return;
-  for (const entry of result.cities) {
-    const label = document.querySelector(`.overlap-city[data-overlap-id="${entry.id}"] .overlap-city-head span`);
-    if (label) label.textContent = overlapRowWhen(entry.city);
+  for (const label of document.querySelectorAll(".overlap-city")) {
+    const tz = label.dataset.tz;
+    const span = label.querySelector(".overlap-city-head span");
+    if (!tz || !span) continue;
+    const parts = zonedParts(overlapScrubMs(), tz);
+    span.textContent = `${formatTime(parts)} · ${dayPeriod(parts.hour)} · local`;
   }
 }
 
@@ -499,9 +591,13 @@ function renderOverlapSheet() {
   state.overlapDayStart = dayStart;
   const zoneName = zoneCityName(zone);
   const summary = overlapText();
-  const rows = cities.map((entry) => {
+  const localSelected = cities.some((entry) => entry.id === 0);
+  const chartRows = localSelected
+    ? cities
+    : [{ id: 0, city: localCity(), benchmark: true }, ...cities];
+  const rows = chartRows.map((entry) => {
     const city = entry.city;
-    const title = overlapCityTitle(entry);
+    const title = entry.benchmark ? "Current Local Time · benchmark" : overlapCityTitle(entry);
     const work = workingSegments(city, dayStart)
       .map((seg) => `<span class="overlap-work" style="left:${(seg.from * 100).toFixed(2)}%;width:${((seg.to - seg.from) * 100).toFixed(2)}%"></span>`)
       .join("");
