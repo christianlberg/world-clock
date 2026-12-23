@@ -65,25 +65,6 @@ function buildLineSegments(features, radius) {
   return geometry;
 }
 
-function buildTimeZoneMeridians(radius) {
-  const positions = [];
-  // 24 standard UTC time-zone boundaries every 15 deg (-172.5 to +172.5)
-  for (let k = 0; k < 24; k += 1) {
-    const lon = -172.5 + k * 15;
-    let prev = null;
-    for (let lat = -84; lat <= 84; lat += 3) {
-      const pt = lonLatToVec3(lon, lat, radius);
-      if (prev) {
-        positions.push(prev.x, prev.y, prev.z, pt.x, pt.y, pt.z);
-      }
-      prev = pt;
-    }
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  return geometry;
-}
-
 function featureBBox(feature) {
   let minLon = 180;
   let minLat = 90;
@@ -140,6 +121,11 @@ function findFeature(features, lon, lat) {
   return null;
 }
 
+function wrapAngleDelta(delta) {
+  let d = ((delta + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  return d;
+}
+
 // Compute shading in Earth-local space so the day-night terminator rotates WITH the Earth when orbiting.
 const VERT = `
 varying vec3 vLocalNormal;
@@ -179,12 +165,14 @@ function dayColour(level) {
 }
 
 export class GlobeView {
-  constructor(canvas, { countries, timezones, onPick, interactive = true }) {
+  constructor(canvas, { countries, timezones, tzBoundaries, onPick, onFlickBack, interactive = true }) {
     this.canvas = canvas;
     this.onPick = onPick;
+    this.onFlickBack = onFlickBack;
     this.interactive = interactive;
     this.countries = countries.features;
     this.timezones = timezones.features;
+    this.tzBoundaries = (tzBoundaries || timezones).features;
     for (const f of this.countries) f._bbox = featureBBox(f);
     for (const f of this.timezones) f._bbox = featureBBox(f);
 
@@ -209,7 +197,7 @@ export class GlobeView {
     this.globe.add(sphere);
     this.sphere = sphere;
 
-    // Single consistent theme colour for continent/country outlines and time-zone meridians.
+    // Single consistent theme colour for both continent/country outlines and real-world time-zone polygon boundaries.
     this.countryMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: false, opacity: 1 });
     this.countryLines = new THREE.LineSegments(
       buildLineSegments(this.countries, 1.006),
@@ -217,9 +205,9 @@ export class GlobeView {
     );
     this.countryLines.renderOrder = 2;
 
-    this.zoneMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: true, opacity: 0.72 });
+    this.zoneMaterial = new THREE.LineBasicMaterial({ color: 0x1a8cff, transparent: true, opacity: 0.78 });
     this.zoneLines = new THREE.LineSegments(
-      buildTimeZoneMeridians(1.004),
+      buildLineSegments(this.tzBoundaries, 1.0045),
       this.zoneMaterial
     );
     this.zoneLines.renderOrder = 1;
@@ -231,12 +219,16 @@ export class GlobeView {
     this.pointer = new THREE.Vector2();
     this.dragging = false;
     this.moved = false;
+    this.startX = 0;
+    this.startY = 0;
     this.lastX = 0;
     this.lastY = 0;
+    this.samples = [];
     this.pinchStart = 0;
     this.pinchDist = 4.35;
     this.rotX = 0.18;
     this.rotY = -1.92;
+    this.anim = null;
     this.applyRotation();
 
     if (this.interactive) this.bind();
@@ -271,6 +263,25 @@ export class GlobeView {
     this.globe.rotation.y = this.rotY;
   }
 
+  animateToLonLat(lon, lat, durationMs = 950) {
+    const targetRotY = THREE.MathUtils.degToRad(-90 - lon);
+    const targetRotX = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(lat), -1.2, 1.2);
+    const dY = wrapAngleDelta(targetRotY - this.rotY);
+    const dX = targetRotX - this.rotX;
+    this.anim = {
+      startRotX: this.rotX,
+      startRotY: this.rotY,
+      dX,
+      dY,
+      startTs: performance.now(),
+      duration: Math.max(150, durationMs),
+    };
+  }
+
+  cancelAnimation() {
+    this.anim = null;
+  }
+
   renderNow() {
     this.renderer.render(this.scene, this.camera);
   }
@@ -284,36 +295,82 @@ export class GlobeView {
     this.camera.updateProjectionMatrix();
   }
 
+  recordSample(x, y) {
+    const now = performance.now();
+    this.samples.push({ x, y, t: now });
+    // Keep only the last 120 ms of movement to measure release velocity accurately.
+    const cutoff = now - 120;
+    while (this.samples.length > 2 && this.samples[0].t < cutoff) {
+      this.samples.shift();
+    }
+  }
+
+  endVelocityPxPerMs() {
+    if (this.samples.length < 2) return { vx: 0, vy: 0 };
+    const first = this.samples[0];
+    const last = this.samples[this.samples.length - 1];
+    const dt = Math.max(1, last.t - first.t);
+    return {
+      vx: (last.x - first.x) / dt,
+      vy: (last.y - first.y) / dt,
+    };
+  }
+
   bind() {
     const el = this.canvas;
     el.addEventListener("pointerdown", (e) => {
       e.stopPropagation();
-      el.setPointerCapture(e.pointerId);
+      this.cancelAnimation();
+      el.setPointerCapture?.(e.pointerId);
       this.dragging = true;
       this.moved = false;
+      this.startX = e.clientX;
+      this.startY = e.clientY;
       this.lastX = e.clientX;
       this.lastY = e.clientY;
+      this.samples = [];
+      this.recordSample(e.clientX, e.clientY);
     });
     el.addEventListener("pointermove", (e) => {
       if (!this.dragging) return;
       e.stopPropagation();
       const dx = e.clientX - this.lastX;
       const dy = e.clientY - this.lastY;
-      if (Math.abs(dx) + Math.abs(dy) > 3) this.moved = true;
+      if (Math.abs(e.clientX - this.startX) + Math.abs(e.clientY - this.startY) > 4) this.moved = true;
       this.rotY += dx * 0.005;
       this.rotX += dy * 0.005;
       this.rotX = Math.max(-1.2, Math.min(1.2, this.rotX));
       this.lastX = e.clientX;
       this.lastY = e.clientY;
+      this.recordSample(e.clientX, e.clientY);
       this.applyRotation();
     });
     el.addEventListener("pointerup", (e) => {
+      if (!this.dragging) return;
       e.stopPropagation();
       this.dragging = false;
-      if (!this.moved) this.pick(e);
+      this.recordSample(e.clientX, e.clientY);
+      if (!this.moved) {
+        this.pick(e);
+        return;
+      }
+      const totalDx = e.clientX - this.startX;
+      const totalDy = e.clientY - this.startY;
+      const { vx, vy } = this.endVelocityPxPerMs();
+      // Fast horizontal flick to the right returns to the city list; slow drags orbit only.
+      if (
+        this.onFlickBack &&
+        totalDx >= 45 &&
+        Math.abs(totalDx) > Math.abs(totalDy) * 1.35 &&
+        vx >= 0.65 &&
+        Math.abs(vx) > Math.abs(vy) * 1.35
+      ) {
+        this.onFlickBack();
+      }
     });
     el.addEventListener("pointercancel", () => {
       this.dragging = false;
+      this.samples = [];
     });
     el.addEventListener(
       "wheel",
@@ -328,7 +385,9 @@ export class GlobeView {
       (e) => {
         e.stopPropagation();
         e.preventDefault();
+        this.cancelAnimation();
         if (e.touches.length === 2) {
+          this.dragging = false;
           this.pinchStart = distance(e.touches[0], e.touches[1]);
           this.pinchDist = this.camera.position.z;
         }
@@ -367,8 +426,16 @@ export class GlobeView {
     this.onPick?.({ lon, lat, zone, country });
   }
 
-  tick() {
+  tick(now) {
     if (!this.running) return;
+    if (this.anim) {
+      const t = Math.min(1, ((now || performance.now()) - this.anim.startTs) / this.anim.duration);
+      const ease = 1 - Math.pow(1 - t, 3);
+      this.rotX = this.anim.startRotX + this.anim.dX * ease;
+      this.rotY = this.anim.startRotY + this.anim.dY * ease;
+      this.applyRotation();
+      if (t >= 1) this.anim = null;
+    }
     this.renderer.render(this.scene, this.camera);
     requestAnimationFrame(this.tick);
   }

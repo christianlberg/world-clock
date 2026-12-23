@@ -260,9 +260,7 @@ const timeBarAnim = {
   offset: 0,
   dragging: false,
   dragBaseOffset: 0,
-  lastTs: 0,
   lastIcon: null,
-  started: false,
 };
 
 function applyTimeBarTransform() {
@@ -271,22 +269,6 @@ function applyTimeBarTransform() {
   let y = timeBarAnim.offset % TIMEBAR_MARK_STEP;
   if (y > 0) y -= TIMEBAR_MARK_STEP;
   track.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0)`;
-}
-
-function startTimeBarAnimation() {
-  if (timeBarAnim.started) return;
-  timeBarAnim.started = true;
-  const step = (ts) => {
-    if (!timeBarAnim.lastTs) timeBarAnim.lastTs = ts;
-    const dt = Math.min(0.1, (ts - timeBarAnim.lastTs) / 1000);
-    timeBarAnim.lastTs = ts;
-    if (state.settings.timeBar && !timeBarAnim.dragging) {
-      timeBarAnim.offset -= dt * 22;
-      applyTimeBarTransform();
-    }
-    requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
 }
 
 function renderTimeBar() {
@@ -305,7 +287,6 @@ function renderTimeBar() {
   }
   track.innerHTML = marks.join("");
   applyTimeBarTransform();
-  startTimeBarAnimation();
 }
 
 function dstChip(ms, tz) {
@@ -585,7 +566,11 @@ function renderList() {
   $("city-list").innerHTML = rows.join("");
   const overlap = overlapText();
   $("overlap").hidden = !overlap;
-  $("overlap").textContent = overlap;
+  if (overlap) {
+    $("overlap").innerHTML = `<span class="overlap-text">${overlap}</span><span class="overlap-cta">View<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+  } else {
+    $("overlap").textContent = "";
+  }
   renderTimeBar();
   updateGlobeReadout();
 }
@@ -737,12 +722,60 @@ function applyEditor() {
   renderList();
 }
 
+const LAST_KNOWN_KEY = "wc_last_known_v1";
+const RIYADH_FALLBACK = { name: "Riyadh", lat: 24.7136, lon: 46.6753, tz: "Asia/Riyadh" };
+
+function loadLastKnown() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAST_KNOWN_KEY) || "null");
+    if (raw && Number.isFinite(raw.lat) && Number.isFinite(raw.lon)) return raw;
+  } catch {}
+  return { ...RIYADH_FALLBACK, savedAt: Date.now() };
+}
+
+function saveLastKnown(pos) {
+  try {
+    const now = Date.now();
+    const record = {
+      name: pos.name || RIYADH_FALLBACK.name,
+      lat: Number.isFinite(pos.lat) ? pos.lat : RIYADH_FALLBACK.lat,
+      lon: Number.isFinite(pos.lon) ? pos.lon : RIYADH_FALLBACK.lon,
+      tz: pos.tz || RIYADH_FALLBACK.tz,
+      savedAt: Number.isFinite(now) && now > 0 ? now : (pos.savedAt || Date.now()),
+    };
+    localStorage.setItem(LAST_KNOWN_KEY, JSON.stringify(record));
+    return record;
+  } catch {
+    return { ...RIYADH_FALLBACK, savedAt: Date.now() };
+  }
+}
+
+function resolveNowTarget() {
+  const city = localCity();
+  if (city && Number.isFinite(city.lat) && Number.isFinite(city.lon) && (city.lat !== 0 || city.lon !== 0)) {
+    return saveLastKnown({ name: city.region || city.name, lat: city.lat, lon: city.lon, tz: city.tz });
+  }
+  const riyadh = cityById(108410);
+  if (riyadh) {
+    return saveLastKnown({ name: riyadh.name, lat: riyadh.lat, lon: riyadh.lon, tz: riyadh.tz });
+  }
+  return loadLastKnown();
+}
+
 function resetToNow() {
-  state.live = true;
+  const cached = loadLastKnown();
+  const deviceNow = Date.now();
+  const validNow = Number.isFinite(deviceNow) && deviceNow > 1577836800000;
+  state.live = validNow;
   state.offsetHours = 0;
-  state.pinnedMs = Date.now();
+  state.pinnedMs = validNow ? deviceNow : (cached.savedAt || Date.now());
+  const target = resolveNowTarget();
   applyChrome();
   renderList();
+  if (state.globe) {
+    state.globe.setInstant(displayedMs());
+    state.globe.animateToLonLat(target.lon, target.lat, 950);
+  }
 }
 
 function setLocalMinutes(totalMinutes) {
@@ -813,6 +846,7 @@ function ensureSettingsPreviewGlobe() {
   state.settingsGlobe = new GlobeView(canvas, {
     countries: state.countriesGeo,
     timezones: state.timezonesGeo,
+    tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
     interactive: false,
   });
   syncSettingsPreviewGlobe();
@@ -1166,7 +1200,12 @@ async function ensureGlobe() {
   state.globe = new GlobeView($("globe-canvas"), {
     countries: state.countriesGeo,
     timezones: state.timezonesGeo,
+    tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
     onPick: showZoneCard,
+    onFlickBack: () => {
+      state.showGlobe = false;
+      applyChrome();
+    },
   });
   state.globe.setTheme(state.settings.theme);
   state.globe.setDayLight(state.settings.globeDay);
@@ -1175,35 +1214,73 @@ async function ensureGlobe() {
 
 function bindTimeBar() {
   const bar = $("timebar");
+  let activeId = null;
+  let startX = 0;
   let startY = 0;
   let startOffset = 0;
+  let lock = null; // "vertical" | "horizontal" | null
+
   bar.addEventListener("pointerdown", (e) => {
-    bar.setPointerCapture(e.pointerId);
+    activeId = e.pointerId;
+    bar.setPointerCapture?.(e.pointerId);
+    startX = e.clientX;
     startY = e.clientY;
     startOffset = state.offsetHours;
-    timeBarAnim.dragging = true;
     timeBarAnim.dragBaseOffset = timeBarAnim.offset;
-    bar.classList.add("dragging");
+    lock = null;
   });
+
   bar.addEventListener("pointermove", (e) => {
-    if (!bar.hasPointerCapture(e.pointerId)) return;
+    if (activeId !== e.pointerId) return;
+    const dx = e.clientX - startX;
     const dy = e.clientY - startY;
-    timeBarAnim.offset = timeBarAnim.dragBaseOffset + dy;
-    applyTimeBarTransform();
-    const steps = Math.round(-dy / 28);
-    const next = startOffset + steps;
-    if (next !== state.offsetHours) {
-      state.offsetHours = next;
-      applyChrome();
-      renderList();
+    if (!lock) {
+      if (Math.hypot(dx, dy) < 8) return;
+      lock = Math.abs(dx) > Math.abs(dy) ? "horizontal" : "vertical";
+      if (lock === "vertical") {
+        timeBarAnim.dragging = true;
+        bar.classList.add("dragging");
+      }
+    }
+    if (lock === "vertical") {
+      timeBarAnim.offset = timeBarAnim.dragBaseOffset + dy;
+      applyTimeBarTransform();
+      const steps = Math.round(-dy / 28);
+      const next = startOffset + steps;
+      if (next !== state.offsetHours) {
+        state.offsetHours = next;
+        applyChrome();
+        renderList();
+      }
     }
   });
-  const endDrag = () => {
+
+  const endDrag = (e) => {
+    if (activeId !== e.pointerId) return;
+    const dx = e.clientX - startX;
+    const finalLock = lock;
+    activeId = null;
+    lock = null;
     timeBarAnim.dragging = false;
     bar.classList.remove("dragging");
+    if (finalLock === "horizontal" && Math.abs(dx) >= 48) {
+      if (!state.showGlobe && dx < 0) {
+        state.showGlobe = true;
+        applyChrome();
+        ensureGlobe();
+      } else if (state.showGlobe && dx > 0) {
+        state.showGlobe = false;
+        applyChrome();
+      }
+    }
   };
   bar.addEventListener("pointerup", endDrag);
-  bar.addEventListener("pointercancel", endDrag);
+  bar.addEventListener("pointercancel", () => {
+    activeId = null;
+    lock = null;
+    timeBarAnim.dragging = false;
+    bar.classList.remove("dragging");
+  });
 }
 
 function bindOverlapScrub() {
@@ -1307,26 +1384,39 @@ function bindListInteractions() {
 function bindPagerSwipe() {
   let x0 = null;
   let y0 = null;
+  let t0 = 0;
+  let onGlobeScreen = false;
   $("pager").addEventListener("touchstart", (e) => {
-    if (e.target.closest(".timebar, input, .sheet, .time-editor, .globe-stage, #globe-canvas, .globe-slider-wrap, .zone-card")) return;
+    if (e.target.closest(".timebar, input, .sheet, .time-editor, #globe-canvas, .globe-slider-wrap")) return;
     x0 = e.touches[0].clientX;
     y0 = e.touches[0].clientY;
+    t0 = performance.now();
+    onGlobeScreen = !!e.target.closest("#screen-globe");
   }, { passive: true });
   $("pager").addEventListener("touchend", (e) => {
     if (x0 == null) return;
     const dx = e.changedTouches[0].clientX - x0;
     const dy = e.changedTouches[0].clientY - y0;
+    const dt = Math.max(1, performance.now() - t0);
     x0 = null;
-    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy)) return;
+    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
     if (!state.showGlobe && dx < 0) {
       state.showGlobe = true;
       applyChrome();
       ensureGlobe();
     } else if (state.showGlobe && dx > 0) {
-      state.showGlobe = false;
-      applyChrome();
+      const vx = dx / dt;
+      if (!onGlobeScreen || vx >= 0.45) {
+        state.showGlobe = false;
+        applyChrome();
+      }
     }
   });
+  // Prevent iOS Safari edge-swipe back navigation when touching anywhere on the globe screen.
+  $("screen-globe").addEventListener("touchmove", (e) => {
+    if (e.target.closest("input")) return;
+    e.preventDefault();
+  }, { passive: false });
 }
 
 function bindUi() {
@@ -1502,16 +1592,19 @@ function bindUi() {
 }
 
 async function loadData() {
-  const [cities, meta, countries, timezones] = await Promise.all([
+  const [cities, meta, countries, timezones, tzBoundaries] = await Promise.all([
     fetch("data/cities.json").then((r) => r.json()),
     fetch("data/meta.json").then((r) => r.json()),
     fetch("data/countries.json").then((r) => r.json()),
     fetch("data/timezones.json").then((r) => r.json()),
+    fetch("data/tz-boundaries.json").then((r) => r.json()).catch(() => null),
   ]);
   state.cities = cities;
   state.meta = meta;
   state.countriesGeo = countries;
   state.timezonesGeo = timezones;
+  state.tzBoundariesGeo = tzBoundaries || timezones;
+  resolveNowTarget();
 }
 
 async function registerSw() {

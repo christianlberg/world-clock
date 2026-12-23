@@ -1,4 +1,4 @@
-const CACHE = "world-clock-v22";
+const CACHE = "world-clock-v23";
 const ASSETS = [
   "./",
   "./css/app.css",
@@ -6,6 +6,7 @@ const ASSETS = [
   "./data/countries.json",
   "./data/meta.json",
   "./data/timezones.json",
+  "./data/tz-boundaries.json",
   "./flags/ad.svg",
   "./flags/ae.svg",
   "./flags/af.svg",
@@ -314,14 +315,34 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+const SHELL_RE = /(\/$|\/index\.html$|\/manifest\.webmanifest$|\/css\/|\/js\/)/;
+
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  const url = new URL(event.request.url);
+  if (url.origin === self.location.origin && SHELL_RE.test(url.pathname)) {
+    // Network-first for app shell so a refresh immediately picks up new deploys, with offline cache fallback.
+    event.respondWith(
+      fetch(event.request)
+        .then((response) => {
+          if (response && response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(event.request).then((c) => c || caches.match("./index.html")))
+    );
+    return;
+  }
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
       return fetch(event.request).then((response) => {
-        const copy = response.clone();
-        caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+        if (response && response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+        }
         return response;
       }).catch(() => caches.match("./index.html"));
     })
