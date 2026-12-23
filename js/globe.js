@@ -1,98 +1,132 @@
 import * as THREE from "../vendor/three.module.min.js";
 import { solarPosition } from "./time.js";
 
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
 function lonLatToVec3(lon, lat, radius) {
-  const phi = THREE.MathUtils.degToRad(90 - lat);
-  const theta = THREE.MathUtils.degToRad(lon + 180);
+  const phi = (90 - lat) * DEG2RAD;
+  const theta = (lon + 180) * DEG2RAD;
+  const sinPhi = Math.sin(phi);
   return new THREE.Vector3(
-    -radius * Math.sin(phi) * Math.cos(theta),
+    -radius * sinPhi * Math.cos(theta),
     radius * Math.cos(phi),
-    radius * Math.sin(phi) * Math.sin(theta)
+    radius * sinPhi * Math.sin(theta)
   );
 }
 
 function vec3ToLonLat(v) {
   const r = v.length();
-  const lat = 90 - THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(v.y / r, -1, 1)));
-  const theta = THREE.MathUtils.radToDeg(Math.atan2(v.z, -v.x));
+  const lat = 90 - Math.acos(THREE.MathUtils.clamp(v.y / r, -1, 1)) * RAD2DEG;
+  const theta = Math.atan2(v.z, -v.x) * RAD2DEG;
   const lon = ((theta - 180 + 540) % 360) - 180;
   return { lon, lat };
 }
 
 function walkRings(geometry, visit) {
   if (!geometry) return;
-  if (geometry.type === "Polygon") {
-    for (const ring of geometry.coordinates) visit(ring);
-  } else if (geometry.type === "MultiPolygon") {
-    for (const poly of geometry.coordinates) {
-      for (const ring of poly) visit(ring);
+  const type = geometry.type;
+  if (type === "Polygon") {
+    const coords = geometry.coordinates;
+    for (let i = 0; i < coords.length; i += 1) visit(coords[i]);
+  } else if (type === "MultiPolygon") {
+    const polys = geometry.coordinates;
+    for (let i = 0; i < polys.length; i += 1) {
+      const poly = polys[i];
+      for (let j = 0; j < poly.length; j += 1) visit(poly[j]);
     }
-  } else if (geometry.type === "LineString") {
+  } else if (type === "LineString") {
     visit(geometry.coordinates);
-  } else if (geometry.type === "MultiLineString") {
-    for (const line of geometry.coordinates) visit(line);
+  } else if (type === "MultiLineString") {
+    const lines = geometry.coordinates;
+    for (let i = 0; i < lines.length; i += 1) visit(lines[i]);
   }
 }
 
 // Long chords between two points on the sphere dip toward the centre and can sink
 // below another line layer or the globe surface. Split segments so no piece spans
 // more than MAX_SEGMENT_ANGLE, keeping every chord just outside its radius.
-const MAX_SEGMENT_ANGLE = THREE.MathUtils.degToRad(1.5);
+const MAX_SEGMENT_ANGLE = 1.5 * DEG2RAD;
+const lineGeomCache = new WeakMap();
 
-function pushArc(a, b, radius, positions) {
-  const ua = a.clone().normalize();
-  const ub = b.clone().normalize();
-  const angle = ua.angleTo(ub);
-  const steps = Math.max(1, Math.ceil(angle / MAX_SEGMENT_ANGLE));
-  let prev = ua.clone().multiplyScalar(radius);
+function pushArcScalar(ax, ay, az, bx, by, bz, radius, positions) {
+  // Inputs are unit vectors.
+  let dot = ax * bx + ay * by + az * bz;
+  if (dot > 1) dot = 1;
+  else if (dot < -1) dot = -1;
+  const angle = Math.acos(dot);
+  if (angle <= MAX_SEGMENT_ANGLE || angle < 1e-9) {
+    positions.push(ax * radius, ay * radius, az * radius, bx * radius, by * radius, bz * radius);
+    return;
+  }
+  const steps = Math.ceil(angle / MAX_SEGMENT_ANGLE);
+  const invSin = 1 / Math.sin(angle);
+  let px = ax * radius;
+  let py = ay * radius;
+  let pz = az * radius;
   for (let s = 1; s <= steps; s += 1) {
-    let p;
+    let nx, ny, nz;
     if (s === steps) {
-      p = ub.clone();
-    } else if (angle < 1e-9) {
-      p = ua.clone();
+      nx = bx * radius;
+      ny = by * radius;
+      nz = bz * radius;
     } else {
       const t = s / steps;
-      const sa = Math.sin((1 - t) * angle) / Math.sin(angle);
-      const sb = Math.sin(t * angle) / Math.sin(angle);
-      p = ua.clone().multiplyScalar(sa).add(ub.clone().multiplyScalar(sb));
-      if (p.lengthSq() < 1e-12) p = ua.clone();
-      p.normalize();
+      const sa = Math.sin((1 - t) * angle) * invSin;
+      const sb = Math.sin(t * angle) * invSin;
+      let vx = ax * sa + bx * sb;
+      let vy = ay * sa + by * sb;
+      let vz = az * sa + bz * sb;
+      const lenSq = vx * vx + vy * vy + vz * vz;
+      if (lenSq < 1e-12) {
+        vx = ax; vy = ay; vz = az;
+      } else {
+        const inv = radius / Math.sqrt(lenSq);
+        vx *= inv; vy *= inv; vz *= inv;
+      }
+      nx = vx; ny = vy; nz = vz;
     }
-    p.multiplyScalar(radius);
-    positions.push(prev.x, prev.y, prev.z, p.x, p.y, p.z);
-    prev = p;
+    positions.push(px, py, pz, nx, ny, nz);
+    px = nx; py = ny; pz = nz;
   }
-}
-
-function ringToPositions(ring, radius) {
-  const pts = [];
-  let prevLon = null;
-  for (const coord of ring) {
-    const lon = coord[0];
-    const lat = coord[1];
-    if (prevLon !== null && Math.abs(lon - prevLon) > 180) {
-      pts.push(null);
-    }
-    pts.push(lonLatToVec3(lon, lat, radius));
-    prevLon = lon;
-  }
-  return pts;
 }
 
 function buildLineSegments(features, radius) {
+  let byRadius = lineGeomCache.get(features);
+  if (byRadius && byRadius.has(radius)) return byRadius.get(radius);
+
   const positions = [];
-  for (const feature of features) {
-    walkRings(feature.geometry, (ring) => {
-      const pts = ringToPositions(ring, radius);
-      for (let i = 1; i < pts.length; i += 1) {
-        if (!pts[i] || !pts[i - 1]) continue;
-        pushArc(pts[i - 1], pts[i], radius, positions);
+  for (let f = 0; f < features.length; f += 1) {
+    walkRings(features[f].geometry, (ring) => {
+      let hasPrev = false;
+      let prevLon = 0;
+      let prevX = 0, prevY = 0, prevZ = 0;
+      for (let i = 0; i < ring.length; i += 1) {
+        const coord = ring[i];
+        const lon = coord[0];
+        const lat = coord[1];
+        const phi = (90 - lat) * DEG2RAD;
+        const theta = (lon + 180) * DEG2RAD;
+        const sinPhi = Math.sin(phi);
+        const ux = -sinPhi * Math.cos(theta);
+        const uy = Math.cos(phi);
+        const uz = sinPhi * Math.sin(theta);
+        if (hasPrev && Math.abs(lon - prevLon) <= 180) {
+          pushArcScalar(prevX, prevY, prevZ, ux, uy, uz, radius, positions);
+        }
+        prevLon = lon;
+        prevX = ux; prevY = uy; prevZ = uz;
+        hasPrev = true;
       }
     });
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  if (!byRadius) {
+    byRadius = new Map();
+    lineGeomCache.set(features, byRadius);
+  }
+  byRadius.set(radius, geometry);
   return geometry;
 }
 
@@ -102,7 +136,9 @@ function featureBBox(feature) {
   let maxLon = -180;
   let maxLat = -90;
   walkRings(feature.geometry, (ring) => {
-    for (const [lon, lat] of ring) {
+    for (let i = 0; i < ring.length; i += 1) {
+      const lon = ring[i][0];
+      const lat = ring[i][1];
       if (lon < minLon) minLon = lon;
       if (lon > maxLon) maxLon = lon;
       if (lat < minLat) minLat = lat;
@@ -128,7 +164,8 @@ function pointInRing(lon, lat, ring) {
 function pointInGeometry(lon, lat, geometry) {
   if (!geometry) return false;
   const polys = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
-  for (const poly of polys) {
+  for (let p = 0; p < polys.length; p += 1) {
+    const poly = polys[p];
     if (!poly.length) continue;
     if (!pointInRing(lon, lat, poly[0])) continue;
     let hole = false;
@@ -144,7 +181,8 @@ function pointInGeometry(lon, lat, geometry) {
 }
 
 function findFeature(features, lon, lat) {
-  for (const feature of features) {
+  for (let i = 0; i < features.length; i += 1) {
+    const feature = features[i];
     const b = feature._bbox;
     if (lon < b.minLon || lon > b.maxLon || lat < b.minLat || lat > b.maxLat) continue;
     if (pointInGeometry(lon, lat, feature.geometry)) return feature;
@@ -153,8 +191,7 @@ function findFeature(features, lon, lat) {
 }
 
 function wrapAngleDelta(delta) {
-  let d = ((delta + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-  return d;
+  return ((delta + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
 }
 
 // Compute shading in Earth-local space so the day-night terminator rotates WITH the Earth when orbiting.
@@ -204,9 +241,15 @@ export class GlobeView {
     this.countries = countries.features;
     this.timezones = timezones.features;
     this.tzBoundaries = (tzBoundaries || timezones).features;
-    for (const f of this.countries) f._bbox = featureBBox(f);
-    for (const f of this.timezones) f._bbox = featureBBox(f);
-    for (const f of this.tzBoundaries) if (!f._bbox) f._bbox = featureBBox(f);
+    for (let i = 0; i < this.countries.length; i += 1) {
+      if (!this.countries[i]._bbox) this.countries[i]._bbox = featureBBox(this.countries[i]);
+    }
+    for (let i = 0; i < this.timezones.length; i += 1) {
+      if (!this.timezones[i]._bbox) this.timezones[i]._bbox = featureBBox(this.timezones[i]);
+    }
+    for (let i = 0; i < this.tzBoundaries.length; i += 1) {
+      if (!this.tzBoundaries[i]._bbox) this.tzBoundaries[i]._bbox = featureBBox(this.tzBoundaries[i]);
+    }
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
     this.renderer.setClearColor(0x05070b, 1);
@@ -229,15 +272,6 @@ export class GlobeView {
     this.globe.add(sphere);
     this.sphere = sphere;
 
-    // Single consistent theme colour for both continent/country outlines and real-world time-zone polygon boundaries.
-    // Layering is fixed by draw order, not by depth, so it is the same on every continent:
-    //   sphere (writes depth) -> time-zone lines -> country/coast outlines.
-    // Both line layers test depth against the sphere only (so the far side stays hidden) and do not
-    // write depth, so country/coast outlines always paint over time-zone lines where they overlap,
-    // and time-zone lines always paint over the globe surface.
-    // three.js draws every opaque object before any transparent one, so the country lines are
-    // marked transparent (opacity 1, visually identical) to share the transparent pass with the
-    // time-zone lines, where renderOrder decides the order.
     this.countryMaterial = new THREE.LineBasicMaterial({
       color: 0x1a8cff,
       transparent: true,
@@ -267,27 +301,34 @@ export class GlobeView {
     this.globe.add(this.zoneLines);
     this.globe.add(this.countryLines);
 
-    // Ocean tap highlight: a semi-transparent fill of the tapped real time-zone polygon
-    // (data/tz-boundaries.json), painted on an equirectangular canvas and wrapped on a sphere
-    // just above the globe surface but below both line layers, so outlines stay visible.
     this.themeHex = "#1a8cff";
-    this.highlightCanvas = document.createElement("canvas");
-    this.highlightCanvas.width = 4096;
-    this.highlightCanvas.height = 2048;
-    this.highlightTexture = new THREE.CanvasTexture(this.highlightCanvas);
-    this.highlightTexture.colorSpace = THREE.SRGBColorSpace;
-    this.highlightTexture.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy?.() || 1);
-    this.highlightMaterial = new THREE.MeshBasicMaterial({
-      map: this.highlightTexture,
-      transparent: true,
-      depthTest: true,
-      depthWrite: false,
-    });
-    this.highlightMesh = new THREE.Mesh(new THREE.SphereGeometry(1.002, 144, 72), this.highlightMaterial);
-    this.highlightMesh.renderOrder = 0.5;
-    this.highlightMesh.visible = false;
-    this.globe.add(this.highlightMesh);
     this.highlightedZone = null;
+    this.highlightMode = null;
+
+    // Only interactive globe needs the highlight overlay canvas and mesh.
+    if (this.interactive) {
+      this.highlightCanvas = document.createElement("canvas");
+      this.highlightCanvas.width = 2048;
+      this.highlightCanvas.height = 1024;
+      this.highlightTexture = new THREE.CanvasTexture(this.highlightCanvas);
+      this.highlightTexture.colorSpace = THREE.SRGBColorSpace;
+      this.highlightTexture.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy?.() || 1);
+      this.highlightMaterial = new THREE.MeshBasicMaterial({
+        map: this.highlightTexture,
+        transparent: true,
+        depthTest: true,
+        depthWrite: false,
+      });
+      this.highlightMesh = new THREE.Mesh(new THREE.SphereGeometry(1.002, 96, 48), this.highlightMaterial);
+      this.highlightMesh.renderOrder = 0.5;
+      this.highlightMesh.visible = false;
+      this.globe.add(this.highlightMesh);
+    } else {
+      this.highlightCanvas = null;
+      this.highlightTexture = null;
+      this.highlightMaterial = null;
+      this.highlightMesh = null;
+    }
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
@@ -306,58 +347,76 @@ export class GlobeView {
     this.velY = 0;
     this.lastTickTs = 0;
     this.anim = null;
-    this.applyRotation();
-
-    if (this.interactive) this.bind();
-    this.resize();
     this.running = true;
     this.paused = false;
+    this.rafId = null;
     this.tick = this.tick.bind(this);
-    requestAnimationFrame(this.tick);
+
+    this.applyRotation();
+    if (this.interactive) this.bind();
+    this.resize();
+    this.requestRender();
   }
 
-  // Stop the render loop while this globe cannot be seen (hidden preview, list screen),
-  // so it does not keep the main thread busy and delay scrolling.
+  requestRender() {
+    if (!this.running || this.paused) return;
+    if (this.rafId !== null) return;
+    this.rafId = requestAnimationFrame(this.tick);
+  }
+
   setPaused(paused) {
     paused = !!paused;
     if (paused === this.paused) return;
     this.paused = paused;
-    if (!paused && this.running) {
+    if (paused) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      return;
+    }
+    if (this.running) {
       this.lastTickTs = 0;
-      requestAnimationFrame(this.tick);
       this.renderNow();
+      if (this.anim || Math.abs(this.velX) > 0.005 || Math.abs(this.velY) > 0.005) {
+        this.requestRender();
+      }
     }
   }
 
-  // Country/continent and time-zone line colour, separate from the theme (which still colours highlights).
   setOutline(hex) {
     const color = new THREE.Color(hex);
     this.countryMaterial.color.copy(color);
     this.zoneMaterial.color.copy(color);
     this.outlineHex = "#" + color.getHexString();
+    this.requestRender();
   }
 
   setTheme(hex) {
     const color = new THREE.Color(hex);
     this.themeHex = "#" + color.getHexString();
-    if (this.highlightedZone) {
+    if (this.highlightedZone && this.highlightCanvas) {
       if (this.highlightMode === "country") this.drawCountryHighlight(this.highlightedZone);
       else this.drawZoneHighlight(this.highlightedZone);
     }
+    this.requestRender();
   }
 
   setDayLight(level) {
     this.dayUniform.value.copy(dayColour(level));
+    this.requestRender();
   }
 
   setSunLonLat(lon, lat) {
     this.sunUniform.value.copy(lonLatToVec3(lon, lat, 1));
+    this.requestRender();
   }
 
   setInstant(ms) {
     const sun = solarPosition(ms);
     this.sunUniform.value.copy(lonLatToVec3(sun.lon, sun.lat, 1));
     this.instant = ms;
+    this.requestRender();
   }
 
   applyRotation() {
@@ -368,8 +427,8 @@ export class GlobeView {
   animateToLonLat(lon, lat, durationMs = 950) {
     this.velX = 0;
     this.velY = 0;
-    const targetRotY = THREE.MathUtils.degToRad(-90 - lon);
-    const targetRotX = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(lat), -1.2, 1.2);
+    const targetRotY = (-90 - lon) * DEG2RAD;
+    const targetRotX = THREE.MathUtils.clamp(lat * DEG2RAD, -1.2, 1.2);
     const dY = wrapAngleDelta(targetRotY - this.rotY);
     const dX = targetRotX - this.rotX;
     this.anim = {
@@ -380,6 +439,8 @@ export class GlobeView {
       startTs: performance.now(),
       duration: Math.max(150, durationMs),
     };
+    this.lastTickTs = 0;
+    this.requestRender();
   }
 
   cancelAnimation() {
@@ -399,12 +460,12 @@ export class GlobeView {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.requestRender();
   }
 
   recordSample(x, y) {
     const now = performance.now();
     this.samples.push({ x, y, t: now });
-    // Keep only the last 120 ms of movement to measure release velocity accurately.
     const cutoff = now - 120;
     while (this.samples.length > 2 && this.samples[0].t < cutoff) {
       this.samples.shift();
@@ -450,6 +511,7 @@ export class GlobeView {
       this.lastY = e.clientY;
       this.recordSample(e.clientX, e.clientY);
       this.applyRotation();
+      this.requestRender();
     });
     el.addEventListener("pointerup", (e) => {
       if (!this.dragging) return;
@@ -463,7 +525,6 @@ export class GlobeView {
       const totalDx = e.clientX - this.startX;
       const totalDy = e.clientY - this.startY;
       const { vx, vy } = this.endVelocityPxPerMs();
-      // Long deliberate fast horizontal swipe right returns to the city list.
       if (
         this.onFlickBack &&
         totalDx >= 140 &&
@@ -476,12 +537,13 @@ export class GlobeView {
         this.onFlickBack();
         return;
       }
-      // Short flick (or any orbit release with speed) imbues rotational inertia proportional to flick speed.
       const radPerSecY = THREE.MathUtils.clamp(vx * 5.0, -9.0, 9.0);
       const radPerSecX = THREE.MathUtils.clamp(vy * 5.0, -6.0, 6.0);
       if (Math.hypot(radPerSecX, radPerSecY) > 0.18) {
         this.velY = radPerSecY;
         this.velX = radPerSecX;
+        this.lastTickTs = 0;
+        this.requestRender();
       }
     });
     el.addEventListener("pointercancel", () => {
@@ -493,6 +555,7 @@ export class GlobeView {
       (e) => {
         e.preventDefault();
         this.camera.position.z = THREE.MathUtils.clamp(this.camera.position.z + e.deltaY * 0.002, 1.16, 6.2);
+        this.requestRender();
       },
       { passive: false }
     );
@@ -518,6 +581,7 @@ export class GlobeView {
         if (e.touches.length === 2 && this.pinchStart) {
           const d = distance(e.touches[0], e.touches[1]);
           this.camera.position.z = THREE.MathUtils.clamp(this.pinchDist * (this.pinchStart / d), 1.16, 6.2);
+          this.requestRender();
         }
       },
       { passive: false }
@@ -532,17 +596,25 @@ export class GlobeView {
   }
 
   drawZoneHighlight(feature) {
+    if (!this.highlightCanvas) return;
     const canvas = this.highlightCanvas;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     if (!feature) return;
     const features = this.featuresForZone(feature);
     const hex = this.themeHex.replace("#", "");
-    const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-    ctx.fillStyle = "rgba(" + rgb.join(", ") + ", 0.42)";
-    for (const item of features.length ? features : [feature]) {
+    const rgb = [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
+    ctx.fillStyle = "rgba(" + rgb[0] + ", " + rgb[1] + ", " + rgb[2] + ", 0.42)";
+    let minX = w, maxX = 0, minY = h, maxY = 0;
+    const list = features.length ? features : [feature];
+    for (let f = 0; f < list.length; f += 1) {
+      const item = list[f];
       const polys =
         item.geometry.type === "Polygon"
           ? [item.geometry.coordinates]
@@ -550,194 +622,223 @@ export class GlobeView {
             ? item.geometry.coordinates
             : [];
       ctx.beginPath();
-      for (const poly of polys) {
-        for (const ring of poly) {
+      for (let p = 0; p < polys.length; p += 1) {
+        const poly = polys[p];
+        for (let r = 0; r < poly.length; r += 1) {
+          const ring = poly[r];
           if (!ring || ring.length < 3) continue;
-          ring.forEach(([lon, lat], i) => {
-            const x = ((lon + 180) / 360) * w;
-            const y = ((90 - lat) / 180) * h;
+          for (let i = 0; i < ring.length; i += 1) {
+            const x = ((ring[i][0] + 180) / 360) * w;
+            const y = ((90 - ring[i][1]) / 180) * h;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
             if (i === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
-          });
+          }
           ctx.closePath();
         }
       }
       ctx.fill("evenodd");
     }
-    // Pieces of one offset can be separated by a landmass that uses another
-    // offset, such as Australia sitting inside GMT+9. Fill each longitude
-    // column from the northernmost to the southernmost pixel of this zone so
-    // the highlight carries through from north to south as one region.
-    this.bridgeZoneHighlight(ctx, w, h, rgb);
+    this.bridgeAndJoinZoneHighlight(ctx, w, h, rgb, minX, maxX, minY, maxY);
     this.highlightTexture.needsUpdate = true;
   }
 
-  bridgeZoneHighlight(ctx, w, h, rgb) {
-    const img = ctx.getImageData(0, 0, w, h);
+  bridgeAndJoinZoneHighlight(ctx, w, h, rgb, rawMinX, rawMaxX, rawMinY, rawMaxY) {
+    const x0 = Math.max(0, Math.floor(rawMinX) - 1);
+    const x1 = Math.min(w - 1, Math.ceil(rawMaxX) + 1);
+    const y0 = Math.max(0, Math.floor(rawMinY) - 1);
+    const y1 = Math.min(h - 1, Math.ceil(rawMaxY) + 1);
+    if (x1 < x0 || y1 < y0) return;
+
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    const img = ctx.getImageData(x0, y0, bw, bh);
     const d = img.data;
+    const r0 = rgb[0], g0 = rgb[1], b0 = rgb[2];
+
     let fillA = 107;
     for (let i = 3; i < d.length; i += 4) {
       if (d[i] > 0) { fillA = d[i]; break; }
     }
-    const paint = (x, y) => {
-      const i = (y * w + x) * 4;
-      if (d[i + 3] === 0) {
-        d[i] = rgb[0];
-        d[i + 1] = rgb[1];
-        d[i + 2] = rgb[2];
-        d[i + 3] = fillA;
-      }
-    };
-    for (let x = 0; x < w; x++) {
+
+    // Pass 1: Vertical north-to-south bridge within each longitude column.
+    for (let x = 0; x < bw; x += 1) {
       let top = -1;
       let bot = -1;
-      for (let y = 0; y < h; y++) {
-        if (d[(y * w + x) * 4 + 3] > 0) {
+      for (let y = 0; y < bh; y += 1) {
+        if (d[(y * bw + x) * 4 + 3] > 0) {
           if (top < 0) top = y;
           bot = y;
         }
       }
       if (top < 0) continue;
-      for (let y = top; y <= bot; y++) paint(x, y);
+      for (let y = top; y <= bot; y += 1) {
+        const i = (y * bw + x) * 4;
+        if (d[i + 3] === 0) {
+          d[i] = r0; d[i + 1] = g0; d[i + 2] = b0; d[i + 3] = fillA;
+        }
+      }
     }
-    ctx.putImageData(img, 0, 0);
-    this.joinNearbyZonePieces(ctx, w, h, rgb, fillA);
-  }
 
-  joinNearbyZonePieces(ctx, w, h, rgb, fillA) {
-    const img = ctx.getImageData(0, 0, w, h);
-    const d = img.data;
-    const seen = new Uint8Array(w * h);
-    const comps = [];
-    const stack = [];
-    const filled = (x, y) => d[(y * w + x) * 4 + 3] > 0;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const start = y * w + x;
-        if (seen[start] || !filled(x, y)) continue;
-        const pixels = [];
-        seen[start] = 1;
-        stack.push(start);
-        while (stack.length) {
-          const idx = stack.pop();
-          pixels.push(idx);
-          const cx = idx % w;
-          const cy = (idx - cx) / w;
-          const neigh = [[cx - 1, cy], [cx + 1, cy], [cx, cy - 1], [cx, cy + 1]];
-          for (const [nx, ny] of neigh) {
-            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-            const nidx = ny * w + nx;
-            if (seen[nidx] || !filled(nx, ny)) continue;
-            seen[nidx] = 1;
-            stack.push(nidx);
-          }
-        }
-        comps.push(pixels);
-      }
-    }
-    // Date-line splits are one region on the globe. Merge components that
-    // touch opposite edges on the same row.
-    const parent = comps.map((_, i) => i);
-    const find = (a) => {
-      while (parent[a] !== a) {
-        parent[a] = parent[parent[a]];
-        a = parent[a];
-      }
-      return a;
-    };
-    const owner = new Int32Array(w * h);
+    // Pass 2: Connected components within the bounding box only (flat typed arrays).
+    const size = bw * bh;
+    const owner = new Int32Array(size);
     owner.fill(-1);
-    comps.forEach((pixels, i) => {
-      for (const idx of pixels) owner[idx] = i;
-    });
-    for (let y = 0; y < h; y++) {
-      const left = owner[y * w];
-      const right = owner[y * w + (w - 1)];
-      if (left >= 0 && right >= 0) {
-        const a = find(left);
-        const b = find(right);
-        if (a !== b) parent[b] = a;
-      }
-    }
-    const groups = new Map();
-    comps.forEach((pixels, i) => {
-      const r = find(i);
-      if (!groups.has(r)) groups.set(r, []);
-      const bucket = groups.get(r);
-      for (const idx of pixels) bucket.push(idx);
-    });
-    const regions = [...groups.values()];
-    if (regions.length < 2) return;
-    const maxGap = Math.round((12 / 360) * w);
-    const paint = (x, y) => {
-      if (x < 0 || y < 0 || x >= w || y >= h) return;
-      const i = (y * w + x) * 4;
-      if (d[i + 3] === 0) {
-        d[i] = rgb[0];
-        d[i + 1] = rgb[1];
-        d[i + 2] = rgb[2];
-        d[i + 3] = fillA;
-      }
-    };
-    const bounds = regions.map((pixels) => {
-      let minX = w, maxX = 0;
-      for (const idx of pixels) {
-        const x = idx % w;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-      }
-      return { minX, maxX, pixels };
-    });
-    for (let i = 0; i < bounds.length; i++) {
-      for (let j = i + 1; j < bounds.length; j++) {
-        const a = bounds[i];
-        const b = bounds[j];
-        let gap = 0;
-        let fromRight = true;
-        if (b.minX > a.maxX) gap = b.minX - a.maxX;
-        else if (a.minX > b.maxX) { gap = a.minX - b.maxX; fromRight = false; }
-        else continue;
-        if (gap <= 1 || gap > maxGap) continue;
-        const left = fromRight ? a : b;
-        const right = fromRight ? b : a;
-        // nearest pixels on the facing edges
-        let best = null;
-        const leftEdge = [];
-        const rightEdge = [];
-        for (const idx of left.pixels) if (idx % w === left.maxX) leftEdge.push(idx);
-        for (const idx of right.pixels) if (idx % w === right.minX) rightEdge.push(idx);
-        for (const li of leftEdge) {
-          const lx = li % w;
-          const ly = (li - lx) / w;
-          for (const ri of rightEdge) {
-            const rx = ri % w;
-            const ry = (ri - rx) / w;
-            const dist = Math.abs(rx - lx) + Math.abs(ry - ly);
-            if (!best || dist < best.dist) best = { dist, lx, ly, rx, ry };
+    const stack = new Int32Array(size);
+    const compRanges = []; // { minX, maxX, pixels: number[] }
+    let compCount = 0;
+
+    for (let y = 0; y < bh; y += 1) {
+      const rowOff = y * bw;
+      for (let x = 0; x < bw; x += 1) {
+        const start = rowOff + x;
+        if (owner[start] >= 0 || d[start * 4 + 3] === 0) continue;
+        const cid = compCount++;
+        owner[start] = cid;
+        let sp = 0;
+        stack[sp++] = start;
+        let cMinX = x, cMaxX = x;
+        const pixels = [];
+        while (sp > 0) {
+          const idx = stack[--sp];
+          pixels.push(idx);
+          const cx = idx % bw;
+          const cy = (idx - cx) / bw;
+          if (cx < cMinX) cMinX = cx;
+          if (cx > cMaxX) cMaxX = cx;
+          if (cx > 0) {
+            const n = idx - 1;
+            if (owner[n] < 0 && d[n * 4 + 3] > 0) { owner[n] = cid; stack[sp++] = n; }
+          }
+          if (cx + 1 < bw) {
+            const n = idx + 1;
+            if (owner[n] < 0 && d[n * 4 + 3] > 0) { owner[n] = cid; stack[sp++] = n; }
+          }
+          if (cy > 0) {
+            const n = idx - bw;
+            if (owner[n] < 0 && d[n * 4 + 3] > 0) { owner[n] = cid; stack[sp++] = n; }
+          }
+          if (cy + 1 < bh) {
+            const n = idx + bw;
+            if (owner[n] < 0 && d[n * 4 + 3] > 0) { owner[n] = cid; stack[sp++] = n; }
           }
         }
-        if (!best) continue;
-        const steps = Math.max(Math.abs(best.rx - best.lx), Math.abs(best.ry - best.ly), 1);
-        for (let s = 0; s <= steps; s++) {
-          const x = Math.round(best.lx + (best.rx - best.lx) * (s / steps));
-          const y = Math.round(best.ly + (best.ry - best.ly) * (s / steps));
-          for (let oy = -2; oy <= 2; oy++) paint(x, y + oy);
+        compRanges.push({ minX: cMinX, maxX: cMaxX, pixels });
+      }
+    }
+
+    if (compCount >= 2) {
+      const parent = new Int32Array(compCount);
+      for (let i = 0; i < compCount; i += 1) parent[i] = i;
+      const find = (a) => {
+        while (parent[a] !== a) {
+          parent[a] = parent[parent[a]];
+          a = parent[a];
+        }
+        return a;
+      };
+      // Date-line splits touch x=0 and x=w-1 on the full canvas.
+      if (x0 === 0 && x1 === w - 1) {
+        for (let y = 0; y < bh; y += 1) {
+          const left = owner[y * bw];
+          const right = owner[y * bw + (bw - 1)];
+          if (left >= 0 && right >= 0) {
+            const a = find(left);
+            const b = find(right);
+            if (a !== b) parent[b] = a;
+          }
+        }
+      }
+      const groups = new Map();
+      for (let i = 0; i < compCount; i += 1) {
+        const r = find(i);
+        let g = groups.get(r);
+        if (!g) {
+          g = { minX: compRanges[i].minX, maxX: compRanges[i].maxX, pixels: compRanges[i].pixels };
+          groups.set(r, g);
+        } else {
+          if (compRanges[i].minX < g.minX) g.minX = compRanges[i].minX;
+          if (compRanges[i].maxX > g.maxX) g.maxX = compRanges[i].maxX;
+          const p = compRanges[i].pixels;
+          for (let k = 0; k < p.length; k += 1) g.pixels.push(p[k]);
+        }
+      }
+      const bounds = [...groups.values()];
+      if (bounds.length >= 2) {
+        const maxGap = Math.round((12 / 360) * w);
+        for (let i = 0; i < bounds.length; i += 1) {
+          for (let j = i + 1; j < bounds.length; j += 1) {
+            const a = bounds[i];
+            const b = bounds[j];
+            let gap = 0;
+            let fromRight = true;
+            if (b.minX > a.maxX) gap = b.minX - a.maxX;
+            else if (a.minX > b.maxX) { gap = a.minX - b.maxX; fromRight = false; }
+            else continue;
+            if (gap <= 1 || gap > maxGap) continue;
+            const left = fromRight ? a : b;
+            const right = fromRight ? b : a;
+            let best = null;
+            const leftEdge = [];
+            const rightEdge = [];
+            for (let k = 0; k < left.pixels.length; k += 1) {
+              const idx = left.pixels[k];
+              if (idx % bw === left.maxX) leftEdge.push(idx);
+            }
+            for (let k = 0; k < right.pixels.length; k += 1) {
+              const idx = right.pixels[k];
+              if (idx % bw === right.minX) rightEdge.push(idx);
+            }
+            for (let li = 0; li < leftEdge.length; li += 1) {
+              const lidx = leftEdge[li];
+              const lx = lidx % bw;
+              const ly = (lidx - lx) / bw;
+              for (let ri = 0; ri < rightEdge.length; ri += 1) {
+                const ridx = rightEdge[ri];
+                const rx = ridx % bw;
+                const ry = (ridx - rx) / bw;
+                const dist = Math.abs(rx - lx) + Math.abs(ry - ly);
+                if (!best || dist < best.dist) best = { dist, lx, ly, rx, ry };
+              }
+            }
+            if (!best) continue;
+            const steps = Math.max(Math.abs(best.rx - best.lx), Math.abs(best.ry - best.ly), 1);
+            for (let s = 0; s <= steps; s += 1) {
+              const px = Math.round(best.lx + (best.rx - best.lx) * (s / steps));
+              const py = Math.round(best.ly + (best.ry - best.ly) * (s / steps));
+              for (let oy = -2; oy <= 2; oy += 1) {
+                const yy = py + oy;
+                if (px < 0 || yy < 0 || px >= bw || yy >= bh) continue;
+                const pi = (yy * bw + px) * 4;
+                if (d[pi + 3] === 0) {
+                  d[pi] = r0; d[pi + 1] = g0; d[pi + 2] = b0; d[pi + 3] = fillA;
+                }
+              }
+            }
+          }
         }
       }
     }
-    ctx.putImageData(img, 0, 0);
+
+    ctx.putImageData(img, x0, y0);
   }
 
   showZoneHighlight(feature) {
+    if (!this.highlightMesh) return;
     this.highlightMode = "zone";
     this.highlightedZone = feature;
     this.drawZoneHighlight(feature);
     this.highlightMesh.visible = true;
     this.canvas.dataset.zoneHighlight = feature?.properties?.name ?? "";
     delete this.canvas.dataset.countryHighlight;
+    this.requestRender();
   }
 
   drawCountryHighlight(feature) {
+    if (!this.highlightCanvas) return;
     const canvas = this.highlightCanvas;
     const ctx = canvas.getContext("2d");
     const w = canvas.width;
@@ -745,8 +846,12 @@ export class GlobeView {
     ctx.clearRect(0, 0, w, h);
     if (!feature) return;
     const hex = this.themeHex.replace("#", "");
-    const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-    ctx.fillStyle = "rgba(" + rgb.join(", ") + ", 0.42)";
+    const rgb = [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
+    ctx.fillStyle = "rgba(" + rgb[0] + ", " + rgb[1] + ", " + rgb[2] + ", 0.42)";
     const polys =
       feature.geometry.type === "Polygon"
         ? [feature.geometry.coordinates]
@@ -754,15 +859,17 @@ export class GlobeView {
           ? feature.geometry.coordinates
           : [];
     ctx.beginPath();
-    for (const poly of polys) {
-      for (const ring of poly) {
+    for (let p = 0; p < polys.length; p += 1) {
+      const poly = polys[p];
+      for (let r = 0; r < poly.length; r += 1) {
+        const ring = poly[r];
         if (!ring || ring.length < 3) continue;
-        ring.forEach(([lon, lat], i) => {
-          const x = ((lon + 180) / 360) * w;
-          const y = ((90 - lat) / 180) * h;
+        for (let i = 0; i < ring.length; i += 1) {
+          const x = ((ring[i][0] + 180) / 360) * w;
+          const y = ((90 - ring[i][1]) / 180) * h;
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
-        });
+        }
         ctx.closePath();
       }
     }
@@ -771,20 +878,23 @@ export class GlobeView {
   }
 
   showCountryHighlight(feature) {
+    if (!this.highlightMesh) return;
     this.highlightMode = "country";
     this.highlightedZone = feature;
     this.drawCountryHighlight(feature);
     this.highlightMesh.visible = true;
     this.canvas.dataset.countryHighlight = feature?.properties?.NAME ?? feature?.properties?.name ?? "";
     delete this.canvas.dataset.zoneHighlight;
+    this.requestRender();
   }
 
   clearZoneHighlight() {
     this.highlightedZone = null;
     this.highlightMode = null;
-    this.highlightMesh.visible = false;
+    if (this.highlightMesh) this.highlightMesh.visible = false;
     delete this.canvas.dataset.zoneHighlight;
     delete this.canvas.dataset.countryHighlight;
+    this.requestRender();
   }
 
   pick(event) {
@@ -802,9 +912,6 @@ export class GlobeView {
     const { lon, lat } = vec3ToLonLat(local);
     const zone = findFeature(this.timezones, lon, lat);
     const country = findFeature(this.countries, lon, lat);
-    // A tap on a country highlights only that country.
-    // A tap on a time zone over the ocean highlights the whole zone,
-    // including the parts that run through land and the parts over ocean.
     let boundary = null;
     if (country) {
       const sameCountry =
@@ -834,10 +941,12 @@ export class GlobeView {
   }
 
   tick(now) {
+    this.rafId = null;
     if (!this.running || this.paused) return;
     const ts = now || performance.now();
     const dt = this.lastTickTs ? Math.min(0.05, Math.max(0.001, (ts - this.lastTickTs) / 1000)) : 0.016;
     this.lastTickTs = ts;
+    let keepGoing = false;
     if (this.anim) {
       const t = Math.min(1, (ts - this.anim.startTs) / this.anim.duration);
       const ease = 1 - Math.pow(1 - t, 3);
@@ -845,6 +954,7 @@ export class GlobeView {
       this.rotY = this.anim.startRotY + this.anim.dY * ease;
       this.applyRotation();
       if (t >= 1) this.anim = null;
+      else keepGoing = true;
     } else if (!this.dragging && (Math.abs(this.velX) > 0.005 || Math.abs(this.velY) > 0.005)) {
       this.rotY += this.velY * dt;
       this.rotX = Math.max(-1.2, Math.min(1.2, this.rotX + this.velX * dt));
@@ -854,9 +964,14 @@ export class GlobeView {
       if (Math.abs(this.velY) < 0.008) this.velY = 0;
       if (Math.abs(this.velX) < 0.008) this.velX = 0;
       this.applyRotation();
+      keepGoing = Math.abs(this.velX) > 0.005 || Math.abs(this.velY) > 0.005;
     }
     this.renderer.render(this.scene, this.camera);
-    requestAnimationFrame(this.tick);
+    if (keepGoing) {
+      this.rafId = requestAnimationFrame(this.tick);
+    } else {
+      this.lastTickTs = 0;
+    }
   }
 }
 

@@ -8,6 +8,10 @@ const MONTHS = [
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const partFormatters = new Map();
+const zonedPartsCache = new Map();
+const offsetCache = new Map();
+const dstCache = new Map();
+let cachedDeviceTz = null;
 
 function formatter(timeZone) {
   let fmt = partFormatters.get(timeZone);
@@ -29,43 +33,63 @@ function formatter(timeZone) {
 }
 
 export function zonedParts(ms, timeZone) {
-  const parts = formatter(timeZone).formatToParts(new Date(ms));
-  const map = {};
-  for (const part of parts) {
-    if (part.type !== "literal") map[part.type] = part.value;
+  const minBucket = Math.floor(ms / 60000);
+  const key = timeZone + "|" + minBucket;
+  const hit = zonedPartsCache.get(key);
+  if (hit) return hit;
+
+  const parts = formatter(timeZone).formatToParts(new Date(minBucket * 60000));
+  let year = 0, month = 1, day = 1, hour = 0, minute = 0, second = 0, weekday = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    switch (part.type) {
+      case "year": year = Number(part.value); break;
+      case "month": month = Number(part.value); break;
+      case "day": day = Number(part.value); break;
+      case "hour": hour = Number(part.value); break;
+      case "minute": minute = Number(part.value); break;
+      case "second": second = Number(part.value); break;
+      case "weekday": {
+        const w = WEEKDAYS.indexOf(part.value);
+        weekday = w < 0 ? 0 : w;
+        break;
+      }
+    }
   }
-  const weekday = WEEKDAYS.indexOf(map.weekday);
-  return {
-    year: Number(map.year),
-    month: Number(map.month),
-    day: Number(map.day),
-    hour: Number(map.hour),
-    minute: Number(map.minute),
-    second: Number(map.second),
-    weekday: weekday < 0 ? 0 : weekday,
-  };
+  const result = { year, month, day, hour, minute, second, weekday };
+  if (zonedPartsCache.size > 4096) zonedPartsCache.clear();
+  zonedPartsCache.set(key, result);
+  return result;
 }
 
 export function pad2(n) {
-  return String(n).padStart(2, "0");
+  return n < 10 ? "0" + n : String(n);
 }
 
 export function formatTime(parts) {
-  return `${pad2(parts.hour)}:${pad2(parts.minute)}`;
+  return pad2(parts.hour) + ":" + pad2(parts.minute);
 }
 
 export function formatDateLine(parts) {
-  return `${WEEKDAYS[parts.weekday]}, ${parts.day} ${MONTHS[parts.month - 1]} ${parts.year}`;
+  return WEEKDAYS[parts.weekday] + ", " + parts.day + " " + MONTHS[parts.month - 1] + " " + parts.year;
 }
 
 export function formatShareDate(parts) {
-  return `${WEEKDAYS[parts.weekday]} ${parts.day} ${MONTHS_SHORT[parts.month - 1]}`;
+  return WEEKDAYS[parts.weekday] + " " + parts.day + " " + MONTHS_SHORT[parts.month - 1];
 }
 
 export function offsetMinutes(ms, timeZone) {
-  const p = zonedParts(ms, timeZone);
+  const minBucket = Math.floor(ms / 60000);
+  const key = timeZone + "|" + minBucket;
+  const hit = offsetCache.get(key);
+  if (hit !== undefined) return hit;
+
+  const p = zonedParts(minBucket * 60000, timeZone);
   const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
-  return Math.round((asUtc - ms) / 60000);
+  const off = Math.round((asUtc - minBucket * 60000) / 60000);
+  if (offsetCache.size > 4096) offsetCache.clear();
+  offsetCache.set(key, off);
+  return off;
 }
 
 export function diffHours(ms, fromZone, toZone) {
@@ -77,7 +101,7 @@ export function formatDiff(hours) {
   const sign = hours > 0 ? "+" : "−";
   const abs = Math.abs(hours);
   const text = Number.isInteger(abs) ? String(abs) : abs.toFixed(1).replace(/\.0$/, "");
-  return `${sign}${text} h`;
+  return sign + text + " h";
 }
 
 export function zonedTimeToUtc(timeZone, year, month, day, hour, minute) {
@@ -109,27 +133,43 @@ export function isWorkingHours(parts) {
   return !isWeekend(parts) && parts.hour >= 8 && parts.hour < 17;
 }
 
-/** Next DST transition within `withinMs`, if the offset changes. */
+/** Next DST transition within `withinMs`, if the offset changes.
+ *  Coarse-samples every 3 days (<=5 checks) and binary-searches only when an offset changes,
+ *  cached per zone per hour bucket.
+ */
 export function upcomingDstChange(ms, timeZone, withinMs = 14 * 86400000) {
-  const startOff = offsetMinutes(ms, timeZone);
-  const step = 3600000;
-  let prev = startOff;
-  for (let t = ms + step; t <= ms + withinMs; t += step) {
+  const hourBucket = Math.floor(ms / 3600000);
+  const key = timeZone + "|" + hourBucket + "|" + withinMs;
+  if (dstCache.has(key)) return dstCache.get(key);
+
+  const baseMs = hourBucket * 3600000;
+  const endMs = baseMs + withinMs;
+  const coarseStep = 3 * 86400000;
+  let prevT = baseMs;
+  let prevOff = offsetMinutes(baseMs, timeZone);
+  let found = null;
+
+  for (let t = Math.min(endMs, baseMs + coarseStep); ; t = Math.min(endMs, t + coarseStep)) {
     const off = offsetMinutes(t, timeZone);
-    if (off !== prev) {
-      // Binary search the hour of change.
-      let lo = t - step;
+    if (off !== prevOff) {
+      let lo = prevT;
       let hi = t;
       while (hi - lo > 60000) {
         const mid = Math.floor((lo + hi) / 2);
-        if (offsetMinutes(mid, timeZone) === prev) lo = mid;
+        if (offsetMinutes(mid, timeZone) === prevOff) lo = mid;
         else hi = mid;
       }
-      return { at: hi, from: prev, to: off };
+      found = { at: hi, from: prevOff, to: off };
+      break;
     }
-    prev = off;
+    if (t >= endMs) break;
+    prevT = t;
+    prevOff = off;
   }
-  return null;
+
+  if (dstCache.size > 1024) dstCache.clear();
+  dstCache.set(key, found);
+  return found;
 }
 
 export function solarPosition(ms) {
@@ -207,7 +247,10 @@ export function roundToNearestHour(ms, timeZone) {
 }
 
 export function deviceTimeZone() {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  if (!cachedDeviceTz) {
+    cachedDeviceTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  }
+  return cachedDeviceTz;
 }
 
 export function zoneCityName(timeZone) {

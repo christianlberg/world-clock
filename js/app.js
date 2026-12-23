@@ -16,14 +16,20 @@ import {
   zonedTimeToUtc,
   zoneCityName,
 } from "./time.js";
-import {
-  GlobeView,
-  DEFAULT_GLOBE_DAY,
-  LIGHT_GREY_GLOBE_DAY,
-  GLOBE_DAY_MIN,
-  GLOBE_DAY_MAX,
-  clampGlobeDay,
-} from "./globe.js";
+const DEFAULT_GLOBE_DAY = 0.28;
+const LIGHT_GREY_GLOBE_DAY = 0.65;
+const GLOBE_DAY_MIN = 0.14;
+const GLOBE_DAY_MAX = 0.78;
+function clampGlobeDay(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_GLOBE_DAY;
+  return Math.min(GLOBE_DAY_MAX, Math.max(GLOBE_DAY_MIN, n));
+}
+let globeModulePromise = null;
+function loadGlobeModule() {
+  if (!globeModulePromise) globeModulePromise = import("./globe.js");
+  return globeModulePromise;
+}
 
 const STORE_KEY = "christian.worldclock.v1";
 // Second copy of the same data. Used only if the main copy is missing, so settings survive
@@ -54,11 +60,17 @@ const PRESET_COLORS = [
 
 const $ = (id) => document.getElementById(id);
 
+const ACTIVE_CITIES_KEY = "wc_active_cities_v1";
 const state = {
   cities: [],
+  cityMap: new Map(),
+  allCitiesLoaded: false,
+  sortedCitiesCache: null,
+  citiesByLetter: null,
   meta: { countries: {} },
   countriesGeo: null,
   timezonesGeo: null,
+  tzBoundariesGeo: null,
   cityIds: [...DEFAULT_CITY_IDS],
   settings: { ...DEFAULT_SETTINGS },
   editing: false,
@@ -95,6 +107,7 @@ function save() {
   } catch {
     /* storage unavailable */
   }
+  saveActiveCityCache();
 }
 
 function readStored(key) {
@@ -141,7 +154,62 @@ function load() {
 }
 
 function cityById(id) {
-  return state.cities.find((c) => c.id === id);
+  return state.cityMap.get(id);
+}
+
+function indexCities(list, { full = false } = {}) {
+  if (!Array.isArray(list)) return;
+  for (let i = 0; i < list.length; i += 1) {
+    const c = list[i];
+    if (c && c.id != null) state.cityMap.set(c.id, c);
+  }
+  if (full) {
+    state.cities = list;
+    state.allCitiesLoaded = true;
+    state.sortedCitiesCache = null;
+    state.citiesByLetter = null;
+  } else {
+    state.cities = [...state.cityMap.values()];
+  }
+}
+
+function saveActiveCityCache() {
+  if (!state.cityMap.size) return;
+  try {
+    const want = new Set([...state.cityIds, state.settings.fixedCityId, 108410]);
+    const loc = localCity();
+    if (loc && loc.id) want.add(loc.id);
+    const keep = [];
+    for (const id of want) {
+      const c = state.cityMap.get(id);
+      if (c) {
+        keep.push({
+          id: c.id, name: c.name, cc: c.cc, region: c.region,
+          tz: c.tz, lat: c.lat, lon: c.lon, pop: c.pop, aliases: c.aliases || [],
+        });
+      }
+    }
+    if (keep.length) localStorage.setItem(ACTIVE_CITIES_KEY, JSON.stringify(keep));
+  } catch {
+    /* ignore */
+  }
+}
+
+function hydrateCachedCities() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ACTIVE_CITIES_KEY) || "null");
+    if (Array.isArray(raw) && raw.length) indexCities(raw, { full: false });
+  } catch {
+    /* ignore */
+  }
+}
+
+function hasAllActiveCities() {
+  for (let i = 0; i < state.cityIds.length; i += 1) {
+    if (!state.cityMap.has(state.cityIds[i])) return false;
+  }
+  if (state.settings.fixedCityId && !state.cityMap.has(state.settings.fixedCityId)) return false;
+  return state.cityMap.size > 0;
 }
 
 function localZone() {
@@ -504,11 +572,14 @@ function overlapResult() {
   if (!cities.length) return null;
   const start = zonedParts(ms, zone);
   const dayStart = zonedTimeToUtc(zone, start.year, start.month, start.day, 0, 0);
+  const flagsByCity = cities.map((entry) => workingHourFlags(entry.city, dayStart));
   let best = { count: -1, from: null, to: null };
   let run = null;
   for (let h = 0; h < 24; h += 1) {
-    const t = dayStart + h * 3600000 + 30 * 60000;
-    const count = cities.filter((entry) => isWorkingHours(zonedParts(t, entry.city.tz))).length;
+    let count = 0;
+    for (let c = 0; c < flagsByCity.length; c += 1) {
+      if (flagsByCity[c][h]) count += 1;
+    }
     if (count > best.count) best = { count, from: h, to: h + 1 };
     else if (count === best.count && best.to === h) best.to = h + 1;
     if (count === cities.length) {
@@ -519,7 +590,7 @@ function overlapResult() {
   let window = run;
   let compromise = null;
   if (!run) {
-    compromise = compromiseWindow(cities, dayStart);
+    compromise = compromiseWindow(cities, dayStart, flagsByCity);
     window = compromise;
   }
   return { cities, scoped, zone, dayStart, best, run, window, compromise, start };
@@ -546,8 +617,8 @@ function hoursOutsideWorking(flags, h) {
   return best;
 }
 
-function compromiseWindow(cities, dayStart) {
-  const flags = cities.map((entry) => workingHourFlags(entry.city, dayStart));
+function compromiseWindow(cities, dayStart, precomputedFlags) {
+  const flags = precomputedFlags || cities.map((entry) => workingHourFlags(entry.city, dayStart));
   if (flags.some((row) => row.every((on) => !on))) return null;
   const outside = [];
   for (let h = 0; h < 24; h += 1) {
@@ -765,29 +836,128 @@ function closeOverlapSheet() {
 }
 
 function toggleOverlapId(id) {
-  if (state.overlapIds.includes(id)) state.overlapIds = state.overlapIds.filter((x) => x !== id);
-  else state.overlapIds = [...state.overlapIds, id];
+  const adding = !state.overlapIds.includes(id);
+  if (adding) state.overlapIds = [...state.overlapIds, id];
+  else state.overlapIds = state.overlapIds.filter((x) => x !== id);
+  const row = $("city-list")?.querySelector(`.row[data-id="${id}"]`);
+  if (row) {
+    row.classList.toggle("overlap-selected", adding);
+    row.setAttribute("aria-pressed", adding ? "true" : "false");
+    lastListSig = listStructureSig();
+    syncOverlapBanner();
+    return;
+  }
   renderList();
 }
 
-function renderList() {
-  const local = localCity();
-  const liveParts = zonedParts(displayedMs(), local.tz);
-  const rows = [rowHtml(local, { local: true, liveParts })];
-  for (const id of state.cityIds) {
-    const city = cityById(id);
-    if (city) rows.push(rowHtml(city, { liveParts }));
-  }
-  $("city-list").innerHTML = rows.join("");
+let lastRenderedMinute = null;
+let lastListSig = "";
+let lastOverlapText = null;
+
+function listStructureSig() {
+  return [
+    state.cityIds.join(","),
+    state.editing ? 1 : 0,
+    state.sharing ? 1 : 0,
+    state.shareIds.join(","),
+    state.overlapIds.join(","),
+    state.openDeleteId || 0,
+    state.deleteAnimId || 0,
+    state.settings.showFlags ? 1 : 0,
+    state.settings.showSunMoon !== false ? 1 : 0,
+    state.settings.fixedCity ? 1 : 0,
+    state.settings.fixedCityId || 0,
+  ].join("|");
+}
+
+function syncOverlapBanner() {
   const overlap = overlapText();
+  if (overlap === lastOverlapText) return;
+  lastOverlapText = overlap;
   $("overlap").hidden = !overlap;
   if (overlap) {
     $("overlap").innerHTML = `<span class="overlap-text">${overlap}</span><span class="overlap-cta">View<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
   } else {
     $("overlap").textContent = "";
   }
+}
+
+function updateListTimes() {
+  const listEl = $("city-list");
+  if (!listEl || !listEl.children.length || listStructureSig() !== lastListSig) {
+    renderList();
+    return;
+  }
+  const ms = displayedMs();
+  const baseMs = liveBaseMs();
+  const lZone = localZone();
+  const local = localCity();
+  lastRenderedMinute = Math.floor(ms / 60000);
+  const rows = listEl.querySelectorAll(".row[data-id]");
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const id = Number(row.dataset.id);
+    const isLocal = id === 0;
+    const city = isLocal ? local : cityById(id);
+    if (!city) continue;
+    const parts = zonedParts(ms, city.tz);
+    const night = isNightAt(ms, city.lat, city.lon);
+    const work = isWorkingHours(parts);
+    const baseParts = zonedParts(baseMs, city.tz);
+    const dateShift = !sameYmd(parts, baseParts);
+    row.classList.toggle("night", night);
+    row.classList.toggle("date-shift", dateShift);
+    const timeEl = row.querySelector(".time");
+    const nextTime = formatTime(parts);
+    if (timeEl && timeEl.textContent !== nextTime) timeEl.textContent = nextTime;
+    const dateEl = row.querySelector(".date");
+    const nextDate = formatDateLine(parts);
+    if (dateEl && dateEl.textContent !== nextDate) dateEl.textContent = nextDate;
+    const metaEl = row.querySelector(".meta-line");
+    if (metaEl) {
+      const diff = isLocal ? "" : formatDiff(diffHours(ms, lZone, city.tz));
+      const dst = dstChip(ms, city.tz);
+      const nextMeta =
+        (diff ? `<span class="chip diff">${diff}</span>` : "") +
+        (work ? `<span class="chip work">Working hours</span>` : "") +
+        dst;
+      if (metaEl.dataset.sig !== nextMeta) {
+        metaEl.dataset.sig = nextMeta;
+        metaEl.innerHTML = nextMeta;
+      }
+    }
+    if (state.settings.showSunMoon) {
+      const smEl = row.querySelector(".sunmoon");
+      if (smEl) {
+        const smKey = night ? "m:" + moonPhase(ms).phase.toFixed(2) + ":" + (city.lat < 0 ? 1 : 0) : "s";
+        if (smEl.dataset.sig !== smKey) {
+          smEl.dataset.sig = smKey;
+          smEl.setAttribute("aria-label", night ? moonPhaseName(moonPhase(ms).phase) : "Day");
+          smEl.innerHTML = night ? moonSvg(ms, city.lat) : sunSvg();
+        }
+      }
+    }
+  }
+  syncOverlapBanner();
+  if (state.showGlobe || state.globe) updateGlobeReadout();
+}
+
+function renderList() {
+  const local = localCity();
+  const ms = displayedMs();
+  const liveParts = zonedParts(ms, local.tz);
+  lastRenderedMinute = Math.floor(ms / 60000);
+  lastListSig = listStructureSig();
+  const rows = [rowHtml(local, { local: true, liveParts })];
+  for (const id of state.cityIds) {
+    const city = cityById(id);
+    if (city) rows.push(rowHtml(city, { liveParts }));
+  }
+  $("city-list").innerHTML = rows.join("");
+  lastOverlapText = null;
+  syncOverlapBanner();
   renderTimeBar();
-  updateGlobeReadout();
+  if (state.showGlobe || state.globe) updateGlobeReadout();
 }
 
 function updateGlobeReadout() {
@@ -1002,7 +1172,7 @@ function setLocalMinutes(totalMinutes) {
   state.live = false;
   state.offsetHours = 0;
   applyChrome();
-  renderList();
+  updateListTimes();
 }
 
 function globeDayCss(level) {
@@ -1051,20 +1221,34 @@ function syncSettingsPreviewGlobe() {
   state.settingsGlobe.renderNow();
 }
 
-function ensureSettingsPreviewGlobe() {
+let settingsPreviewInitPromise = null;
+async function ensureSettingsPreviewGlobe() {
   const canvas = $("settings-globe-canvas");
-  if (!canvas || !state.countriesGeo || !state.timezonesGeo) return;
+  if (!canvas) return;
   if (state.settingsGlobe) {
     syncSettingsPreviewGlobe();
     return;
   }
-  state.settingsGlobe = new GlobeView(canvas, {
-    countries: state.countriesGeo,
-    timezones: state.timezonesGeo,
-    tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
-    interactive: false,
-  });
-  syncSettingsPreviewGlobe();
+  if (!settingsPreviewInitPromise) {
+    settingsPreviewInitPromise = Promise.all([loadGlobeModule(), ensureGlobeData()]).then(([mod]) => {
+      if (state.settingsGlobe) return;
+      const c = $("settings-globe-canvas");
+      if (!c || !state.countriesGeo || !state.timezonesGeo) return;
+      state.settingsGlobe = new mod.GlobeView(c, {
+        countries: state.countriesGeo,
+        timezones: state.timezonesGeo,
+        tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
+        interactive: false,
+      });
+      state.settingsGlobe.setPaused(true);
+    }).finally(() => {
+      settingsPreviewInitPromise = null;
+    });
+  }
+  await settingsPreviewInitPromise;
+  if (!$("settings-globe-preview").hidden && state.settingsGlobe) {
+    syncSettingsPreviewGlobe();
+  }
 }
 
 function showSettingsGlobePreview() {
@@ -1072,8 +1256,6 @@ function showSettingsGlobePreview() {
   if (!panel) return;
   panel.hidden = false;
   ensureSettingsPreviewGlobe();
-  if (state.settingsGlobe) state.settingsGlobe.setPaused(false);
-  requestAnimationFrame(() => syncSettingsPreviewGlobe());
 }
 
 function hideSettingsGlobePreview() {
@@ -1238,24 +1420,39 @@ function drawColourWheel() {
   const light = Number($("theme-l")?.value || 55);
   if (!wheelCache.image || wheelCache.light !== light) {
     const image = ctx.createImageData(size, size);
+    const data = image.data;
+    const l = light / 100;
+    const lFactor = l < 0.5 ? l : 1 - l;
+    const rSq = radius * radius;
+    const invRadius = 1 / radius;
+    const radToDeg = 180 / Math.PI;
     for (let y = 0; y < size; y += 1) {
+      const dy = y - cy;
+      const dy2 = dy * dy;
+      const rowOff = y * size;
       for (let x = 0; x < size; x += 1) {
         const dx = x - cx;
-        const dy = y - cy;
-        const dist = Math.hypot(dx, dy);
-        const i = (y * size + x) * 4;
-        if (dist > radius) {
-          image.data[i + 3] = 0;
+        const distSq = dx * dx + dy2;
+        const i = (rowOff + x) * 4;
+        if (distSq > rSq) {
+          data[i + 3] = 0;
           continue;
         }
-        let hue = (Math.atan2(dy, dx) * 180) / Math.PI;
+        let hue = Math.atan2(dy, dx) * radToDeg;
         if (hue < 0) hue += 360;
-        const sat = Math.min(100, (dist / radius) * 100);
-        const hex = hslToHex(hue, sat, light).slice(1);
-        image.data[i] = parseInt(hex.slice(0, 2), 16);
-        image.data[i + 1] = parseInt(hex.slice(2, 4), 16);
-        image.data[i + 2] = parseInt(hex.slice(4, 6), 16);
-        image.data[i + 3] = 255;
+        const s = Math.min(1, Math.sqrt(distSq) * invRadius);
+        const a = s * lFactor;
+        const h30 = hue / 30;
+        const k0 = h30 % 12;
+        const k8 = (8 + h30) % 12;
+        const k4 = (4 + h30) % 12;
+        const f0 = l - a * Math.max(-1, Math.min(k0 - 3, Math.min(9 - k0, 1)));
+        const f8 = l - a * Math.max(-1, Math.min(k8 - 3, Math.min(9 - k8, 1)));
+        const f4 = l - a * Math.max(-1, Math.min(k4 - 3, Math.min(9 - k4, 1)));
+        data[i] = (f0 * 255 + 0.5) | 0;
+        data[i + 1] = (f8 * 255 + 0.5) | 0;
+        data[i + 2] = (f4 * 255 + 0.5) | 0;
+        data[i + 3] = 255;
       }
     }
     wheelCache = { light, image };
@@ -1303,39 +1500,54 @@ function applyWheelPointer(canvas, clientX, clientY) {
   setTheme(hslToHex(hue, sat, light));
 }
 
-function sortedCities() {
-  return [...state.cities].sort((a, b) => a.name.localeCompare(b.name, "en"));
-}
-
-function cityMatches(city, q) {
-  if (!q) return true;
-  const hay = [city.name, city.region, city.tz, city.cc, ...(city.aliases || [])].join(" ").toLowerCase();
-  return hay.includes(q);
-}
-
 function renderPicker() {
   const q = $("city-search").value.trim().toLowerCase();
   const letter = state.pickLetter;
   const list = $("city-pick-list");
-  const cities = sortedCities().filter((c) => {
-    if (!cityMatches(c, q)) return false;
-    if (!q && letter) return c.name.toUpperCase().startsWith(letter);
-    return true;
-  });
-  if (q) {
-    cities.sort((a, b) => {
-      const score = (c) => {
-        const name = c.name.toLowerCase();
-        if (name === q) return 0;
-        if (name.startsWith(q)) return 1;
-        if (name.includes(q)) return 2;
-        if ((c.aliases || []).some((alias) => alias.toLowerCase().includes(q))) return 3;
-        return 4;
-      };
-      return score(a) - score(b) || b.pop - a.pop;
+  if (!state.allCitiesLoaded) {
+    list.innerHTML = `<div class="pick-row"><span>Loading cities…</span></div>`;
+    ensureAllCities().then(() => {
+      if (!$("sheet-add").hidden) renderPicker();
     });
+    return;
   }
-  const slice = cities.slice(0, 400);
+  if (!state.sortedCitiesCache) {
+    const collator = new Intl.Collator("en");
+    const sorted = [...state.cities].sort((a, b) => collator.compare(a.name, b.name));
+    const byLetter = new Map();
+    for (let i = 0; i < sorted.length; i += 1) {
+      const c = sorted[i];
+      c._nameL = c.name.toLowerCase();
+      c._q = (c.name + " " + c.region + " " + c.tz + " " + c.cc + (c.aliases && c.aliases.length ? " " + c.aliases.join(" ") : "")).toLowerCase();
+      const ch = c.name.charAt(0).toUpperCase();
+      let arr = byLetter.get(ch);
+      if (!arr) { arr = []; byLetter.set(ch, arr); }
+      arr.push(c);
+    }
+    state.sortedCitiesCache = sorted;
+    state.citiesByLetter = byLetter;
+  }
+  let slice;
+  if (!q) {
+    const source = letter ? (state.citiesByLetter?.get(letter) || []) : (state.sortedCitiesCache || state.cities);
+    slice = source.slice(0, 400);
+  } else {
+    const all = state.sortedCitiesCache || state.cities;
+    const b0 = [], b1 = [], b2 = [], b3 = [], b4 = [];
+    for (let i = 0; i < all.length; i += 1) {
+      const c = all[i];
+      if (!c._q.includes(q)) continue;
+      const name = c._nameL;
+      if (name === q) b0.push(c);
+      else if (name.startsWith(q)) b1.push(c);
+      else if (name.includes(q)) b2.push(c);
+      else if ((c.aliases || []).some((alias) => alias.toLowerCase().includes(q))) b3.push(c);
+      else b4.push(c);
+    }
+    const byPop = (a, b) => b.pop - a.pop;
+    b0.sort(byPop); b1.sort(byPop); b2.sort(byPop); b3.sort(byPop); b4.sort(byPop);
+    slice = [...b0, ...b1, ...b2, ...b3, ...b4].slice(0, 400);
+  }
   list.innerHTML = slice
     .map(
       (c) => `<button type="button" class="pick-row" data-add="${c.id}"><strong>${c.name}</strong><span>${c.region} · ${c.tz}</span></button>`
@@ -1398,6 +1610,11 @@ function showZoneCard(hit) {
   const parts = zonedParts(ms, tz);
   const riyadh = zonedParts(ms, "Asia/Riyadh");
   const pop = countryPopFromFeature(hit.country);
+  if (!state.allCitiesLoaded && hit.country) {
+    ensureAllCities().then(() => {
+      if (state.lastHit === hit && !$("zone-card").hidden) showZoneCard(hit);
+    });
+  }
   const cities = majorCitiesForCountry(hit.country, 5);
   card.hidden = false;
   card.innerHTML = `
@@ -1419,26 +1636,38 @@ function showZoneCard(hit) {
   `;
 }
 
+let globeInitPromise = null;
 async function ensureGlobe() {
   if (state.globe) {
     state.globe.resize();
+    state.globe.setPaused(!state.showGlobe);
     state.globe.setInstant(displayedMs());
+    updateGlobeReadout();
     return;
   }
-  state.globe = new GlobeView($("globe-canvas"), {
-    countries: state.countriesGeo,
-    timezones: state.timezonesGeo,
-    tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
-    onPick: showZoneCard,
-    onFlickBack: () => {
-      state.showGlobe = false;
-      applyChrome();
-    },
-  });
-  applyGlobeColours(state.globe);
-  state.globe.setPaused(!state.showGlobe);
-  state.globe.setDayLight(state.settings.globeDay);
-  state.globe.setInstant(displayedMs());
+  if (!globeInitPromise) {
+    globeInitPromise = Promise.all([loadGlobeModule(), ensureGlobeData()]).then(([mod]) => {
+      if (state.globe) return;
+      state.globe = new mod.GlobeView($("globe-canvas"), {
+        countries: state.countriesGeo,
+        timezones: state.timezonesGeo,
+        tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
+        onPick: showZoneCard,
+        onFlickBack: () => {
+          state.showGlobe = false;
+          applyChrome();
+        },
+      });
+      applyGlobeColours(state.globe);
+      state.globe.setPaused(!state.showGlobe);
+      state.globe.setDayLight(state.settings.globeDay);
+      state.globe.setInstant(displayedMs());
+      updateGlobeReadout();
+    }).finally(() => {
+      globeInitPromise = null;
+    });
+  }
+  await globeInitPromise;
 }
 
 function bindTimeBar() {
@@ -1478,8 +1707,8 @@ function bindTimeBar() {
       const next = startOffset + steps;
       if (next !== state.offsetHours) {
         state.offsetHours = next;
-        applyChrome();
-        renderList();
+        $("btn-now").classList.toggle("active", state.live && state.offsetHours === 0);
+        updateListTimes();
       }
     }
   });
@@ -1759,7 +1988,6 @@ function bindUi() {
     if (applySettingControl(e)) {
       save();
       applyChrome();
-      renderList();
     }
   });
   $("settings-body").addEventListener("click", (e) => {
@@ -1805,7 +2033,7 @@ function bindUi() {
       state.settings.timeBarIcon = iconChoice.dataset.icon;
       save();
       applyChrome();
-      renderList();
+      renderTimeBar();
       renderSettings();
     }
     const planeScheme = e.target.closest("[data-plane-scheme]");
@@ -1813,7 +2041,6 @@ function bindUi() {
       state.settings.planeScheme = planeScheme.dataset.planeScheme;
       save();
       applyChrome();
-      renderList();
       renderSettings();
     }
   });
@@ -1886,20 +2113,67 @@ function bindUi() {
   bindPagerSwipe();
 }
 
-async function loadData() {
-  const [cities, meta, countries, timezones, tzBoundaries] = await Promise.all([
-    fetch("data/cities.json").then((r) => r.json()),
-    fetch("data/meta.json").then((r) => r.json()),
-    fetch("data/countries.json").then((r) => r.json()),
-    fetch("data/timezones.json").then((r) => r.json()),
-    fetch("data/tz-boundaries.json").then((r) => r.json()).catch(() => null),
-  ]);
-  state.cities = cities;
-  state.meta = meta;
-  state.countriesGeo = countries;
-  state.timezonesGeo = timezones;
-  state.tzBoundariesGeo = tzBoundaries || timezones;
-  resolveNowTarget();
+let allCitiesPromise = null;
+function ensureAllCities() {
+  if (state.allCitiesLoaded) return Promise.resolve();
+  if (!allCitiesPromise) {
+    allCitiesPromise = fetch("data/cities.json")
+      .then((r) => r.json())
+      .then((cities) => {
+        indexCities(cities, { full: true });
+        saveActiveCityCache();
+        resolveNowTarget();
+      })
+      .catch((err) => {
+        allCitiesPromise = null;
+        throw err;
+      });
+  }
+  return allCitiesPromise;
+}
+
+let globeDataPromise = null;
+function ensureGlobeData() {
+  if (state.countriesGeo && state.timezonesGeo) return Promise.resolve();
+  if (!globeDataPromise) {
+    globeDataPromise = Promise.all([
+      fetch("data/meta.json").then((r) => r.json()),
+      fetch("data/countries.json").then((r) => r.json()),
+      fetch("data/timezones.json").then((r) => r.json()),
+      fetch("data/tz-boundaries.json").then((r) => r.json()).catch(() => null),
+    ])
+      .then(([meta, countries, timezones, tzBoundaries]) => {
+        state.meta = meta;
+        state.countriesGeo = countries;
+        state.timezonesGeo = timezones;
+        state.tzBoundariesGeo = tzBoundaries || timezones;
+      })
+      .catch((err) => {
+        globeDataPromise = null;
+        throw err;
+      });
+  }
+  return globeDataPromise;
+}
+
+async function loadInitialCities() {
+  hydrateCachedCities();
+  if (hasAllActiveCities()) {
+    resolveNowTarget();
+    return;
+  }
+  try {
+    const defaults = await fetch("data/default-cities.json").then((r) => r.json());
+    indexCities(defaults, { full: false });
+  } catch {
+    /* fall through to full cities */
+  }
+  if (hasAllActiveCities()) {
+    saveActiveCityCache();
+    resolveNowTarget();
+    return;
+  }
+  await ensureAllCities();
 }
 
 async function registerSw() {
@@ -1916,15 +2190,16 @@ async function main() {
   applyChrome();
   renderAz();
   bindUi();
-  await loadData();
+  await loadInitialCities();
   applyChrome();
   renderList();
   registerSw();
   setInterval(() => {
-    if (state.live) {
-      state.deleteAnimId = null;
-      renderList();
-    }
+    if (!state.live) return;
+    const curMin = Math.floor(displayedMs() / 60000);
+    if (curMin === lastRenderedMinute) return;
+    state.deleteAnimId = null;
+    updateListTimes();
   }, 1000);
 }
 
