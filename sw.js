@@ -1,4 +1,4 @@
-const CACHE = "world-clock-v20";
+const CACHE = "world-clock-v21";
 const ASSETS = [
   "./",
   "./css/app.css",
@@ -285,10 +285,12 @@ const ASSETS = [
   "./flags/zm.svg",
   "./flags/zw.svg",
   "./icons/apple-touch-icon.png",
+  "./icons/apple-touch-icon-globe.png",
   "./icons/favicon-32.png",
   "./icons/icon-1024.png",
   "./icons/icon-192.png",
-  "./icons/icon-512.png",
+  "./icons/icon-192-globe.png",
+  "./icons/icon-512-globe.png",
   "./index.html",
   "./js/app.js",
   "./js/globe.js",
