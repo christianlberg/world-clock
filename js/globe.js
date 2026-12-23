@@ -320,7 +320,10 @@ export class GlobeView {
     this.countryMaterial.color.copy(color);
     this.zoneMaterial.color.copy(color);
     this.themeHex = "#" + color.getHexString();
-    if (this.highlightedZone) this.drawZoneHighlight(this.highlightedZone);
+    if (this.highlightedZone) {
+      if (this.highlightMode === "country") this.drawCountryHighlight(this.highlightedZone);
+      else this.drawZoneHighlight(this.highlightedZone);
+    }
   }
 
   setDayLight(level) {
@@ -706,16 +709,62 @@ export class GlobeView {
   }
 
   showZoneHighlight(feature) {
+    this.highlightMode = "zone";
     this.highlightedZone = feature;
     this.drawZoneHighlight(feature);
     this.highlightMesh.visible = true;
     this.canvas.dataset.zoneHighlight = feature?.properties?.name ?? "";
+    delete this.canvas.dataset.countryHighlight;
+  }
+
+  drawCountryHighlight(feature) {
+    const canvas = this.highlightCanvas;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    if (!feature) return;
+    const hex = this.themeHex.replace("#", "");
+    const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    ctx.fillStyle = "rgba(" + rgb.join(", ") + ", 0.42)";
+    const polys =
+      feature.geometry.type === "Polygon"
+        ? [feature.geometry.coordinates]
+        : feature.geometry.type === "MultiPolygon"
+          ? feature.geometry.coordinates
+          : [];
+    ctx.beginPath();
+    for (const poly of polys) {
+      for (const ring of poly) {
+        if (!ring || ring.length < 3) continue;
+        ring.forEach(([lon, lat], i) => {
+          const x = ((lon + 180) / 360) * w;
+          const y = ((90 - lat) / 180) * h;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+      }
+    }
+    ctx.fill("evenodd");
+    this.highlightTexture.needsUpdate = true;
+  }
+
+  showCountryHighlight(feature) {
+    this.highlightMode = "country";
+    this.highlightedZone = feature;
+    this.drawCountryHighlight(feature);
+    this.highlightMesh.visible = true;
+    this.canvas.dataset.countryHighlight = feature?.properties?.NAME ?? feature?.properties?.name ?? "";
+    delete this.canvas.dataset.zoneHighlight;
   }
 
   clearZoneHighlight() {
     this.highlightedZone = null;
+    this.highlightMode = null;
     this.highlightMesh.visible = false;
     delete this.canvas.dataset.zoneHighlight;
+    delete this.canvas.dataset.countryHighlight;
   }
 
   pick(event) {
@@ -733,12 +782,34 @@ export class GlobeView {
     const { lon, lat } = vec3ToLonLat(local);
     const zone = findFeature(this.timezones, lon, lat);
     const country = findFeature(this.countries, lon, lat);
-    // A tap highlights every polygon that shares the tapped time-zone offset,
-    // on land or ocean, so split regions such as Egypt and South Africa fill together
-    // and land zones such as India are included.
-    let boundary = findFeature(this.tzBoundaries, lon, lat);
-    if (boundary) this.showZoneHighlight(boundary);
-    else this.clearZoneHighlight();
+    // A tap on a country highlights only that country.
+    // A tap on a time zone over the ocean highlights the whole zone,
+    // including the parts that run through land and the parts over ocean.
+    let boundary = null;
+    if (country) {
+      const sameCountry =
+        this.highlightMode === "country" && this.highlightedZone === country;
+      if (sameCountry) {
+        this.clearZoneHighlight();
+        this.onPick?.(null);
+        return;
+      }
+      this.showCountryHighlight(country);
+    } else {
+      boundary = findFeature(this.tzBoundaries, lon, lat);
+      const key = boundary ? String(boundary.properties?.name ?? boundary.properties?.zone ?? "") : "";
+      const current = this.highlightedZone
+        ? String(this.highlightedZone.properties?.name ?? this.highlightedZone.properties?.zone ?? "")
+        : "";
+      const sameZone = this.highlightMode === "zone" && boundary && key === current;
+      if (sameZone) {
+        this.clearZoneHighlight();
+        this.onPick?.(null);
+        return;
+      }
+      if (boundary) this.showZoneHighlight(boundary);
+      else this.clearZoneHighlight();
+    }
     this.onPick?.({ lon, lat, zone, country, ocean: !country, highlightedZone: boundary });
   }
 
