@@ -228,6 +228,9 @@ export class GlobeView {
     this.pinchDist = 4.35;
     this.rotX = 0.18;
     this.rotY = -1.92;
+    this.velX = 0;
+    this.velY = 0;
+    this.lastTickTs = 0;
     this.anim = null;
     this.applyRotation();
 
@@ -264,6 +267,8 @@ export class GlobeView {
   }
 
   animateToLonLat(lon, lat, durationMs = 950) {
+    this.velX = 0;
+    this.velY = 0;
     const targetRotY = THREE.MathUtils.degToRad(-90 - lon);
     const targetRotX = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(lat), -1.2, 1.2);
     const dY = wrapAngleDelta(targetRotY - this.rotY);
@@ -280,6 +285,8 @@ export class GlobeView {
 
   cancelAnimation() {
     this.anim = null;
+    this.velX = 0;
+    this.velY = 0;
   }
 
   renderNow() {
@@ -357,15 +364,25 @@ export class GlobeView {
       const totalDx = e.clientX - this.startX;
       const totalDy = e.clientY - this.startY;
       const { vx, vy } = this.endVelocityPxPerMs();
-      // Fast horizontal flick to the right returns to the city list; slow drags orbit only.
+      // Long deliberate fast horizontal swipe right returns to the city list.
       if (
         this.onFlickBack &&
-        totalDx >= 45 &&
-        Math.abs(totalDx) > Math.abs(totalDy) * 1.35 &&
-        vx >= 0.65 &&
-        Math.abs(vx) > Math.abs(vy) * 1.35
+        totalDx >= 140 &&
+        Math.abs(totalDx) > Math.abs(totalDy) * 1.5 &&
+        vx >= 0.75 &&
+        Math.abs(vx) > Math.abs(vy) * 1.5
       ) {
+        this.velX = 0;
+        this.velY = 0;
         this.onFlickBack();
+        return;
+      }
+      // Short flick (or any orbit release with speed) imbues rotational inertia proportional to flick speed.
+      const radPerSecY = THREE.MathUtils.clamp(vx * 5.0, -9.0, 9.0);
+      const radPerSecX = THREE.MathUtils.clamp(vy * 5.0, -6.0, 6.0);
+      if (Math.hypot(radPerSecX, radPerSecY) > 0.18) {
+        this.velY = radPerSecY;
+        this.velX = radPerSecX;
       }
     });
     el.addEventListener("pointercancel", () => {
@@ -428,13 +445,25 @@ export class GlobeView {
 
   tick(now) {
     if (!this.running) return;
+    const ts = now || performance.now();
+    const dt = this.lastTickTs ? Math.min(0.05, Math.max(0.001, (ts - this.lastTickTs) / 1000)) : 0.016;
+    this.lastTickTs = ts;
     if (this.anim) {
-      const t = Math.min(1, ((now || performance.now()) - this.anim.startTs) / this.anim.duration);
+      const t = Math.min(1, (ts - this.anim.startTs) / this.anim.duration);
       const ease = 1 - Math.pow(1 - t, 3);
       this.rotX = this.anim.startRotX + this.anim.dX * ease;
       this.rotY = this.anim.startRotY + this.anim.dY * ease;
       this.applyRotation();
       if (t >= 1) this.anim = null;
+    } else if (!this.dragging && (Math.abs(this.velX) > 0.005 || Math.abs(this.velY) > 0.005)) {
+      this.rotY += this.velY * dt;
+      this.rotX = Math.max(-1.2, Math.min(1.2, this.rotX + this.velX * dt));
+      const damping = Math.pow(0.935, dt * 60);
+      this.velY *= damping;
+      this.velX *= damping;
+      if (Math.abs(this.velY) < 0.008) this.velY = 0;
+      if (Math.abs(this.velX) < 0.008) this.velX = 0;
+      this.applyRotation();
     }
     this.renderer.render(this.scene, this.camera);
     requestAnimationFrame(this.tick);
