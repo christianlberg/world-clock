@@ -26,7 +26,7 @@
 html, body {
   margin: 0;
   height: 100%;
-  background: #0b1f3a;
+  background: #1a8cff;
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   -webkit-tap-highlight-color: transparent;
@@ -37,7 +37,7 @@ button { cursor: pointer; }
 
 #app {
   height: 100%;
-  max-width: 430px;
+  width: 100%;
   margin: 0 auto;
   background: var(--bg);
   position: relative;
@@ -1038,11 +1038,6 @@ body.plane-blue-on-white .icon-choice.selected {
   font-size: 13px;
   z-index: 50;
   max-width: 90%;
-}
-
-@media (min-width: 431px) {
-  body { display: grid; place-items: center; }
-  #app { height: min(100%, 932px); border-radius: 18px; box-shadow: 0 20px 60px rgba(0,0,0,0.35); }
 }
 
 html, body, #app, .pager, .screen-globe, .globe-stage, #globe-canvas {

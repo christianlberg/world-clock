@@ -1,4 +1,4 @@
-const CACHE = "world-clock-v25";
+const CACHE = "world-clock-v26";
 const ASSETS = [
   "./",
   "./css/app.css",
