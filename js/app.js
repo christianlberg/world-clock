@@ -164,6 +164,8 @@ function applyChrome() {
   const theme = state.settings.theme;
   document.documentElement.style.setProperty("--theme", theme);
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme);
+  document.documentElement.style.background = theme;
+  document.body.style.background = theme;
   document.body.classList.toggle("timebar-off", !state.settings.timeBar);
   document.body.classList.toggle("timebar-left", state.settings.timeBar && state.settings.timeBarPosition === "left");
   document.body.classList.toggle("timebar-right", state.settings.timeBar && state.settings.timeBarPosition !== "left");

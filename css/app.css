@@ -26,7 +26,7 @@
 html, body {
   margin: 0;
   height: 100%;
-  background: #1a8cff;
+  background: var(--theme);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   -webkit-tap-highlight-color: transparent;
@@ -1080,3 +1080,10 @@ html, body, #app, .pager, .screen-globe, .globe-stage, #globe-canvas {
   font-weight: 600;
 }
 .overlap-cta svg { width: 13px; height: 13px; display: block; }
+
+@media (display-mode: standalone) {
+  :root {
+    --status-floor: 0px;
+    --blur-gap: 10px;
+  }
+}
