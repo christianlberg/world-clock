@@ -541,7 +541,168 @@ export class GlobeView {
       }
       ctx.fill("evenodd");
     }
+    // Pieces of one offset can be separated by a landmass that uses another
+    // offset, such as Australia sitting inside GMT+9. Fill each longitude
+    // column from the northernmost to the southernmost pixel of this zone so
+    // the highlight carries through from north to south as one region.
+    this.bridgeZoneHighlight(ctx, w, h, rgb);
     this.highlightTexture.needsUpdate = true;
+  }
+
+  bridgeZoneHighlight(ctx, w, h, rgb) {
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    let fillA = 107;
+    for (let i = 3; i < d.length; i += 4) {
+      if (d[i] > 0) { fillA = d[i]; break; }
+    }
+    const paint = (x, y) => {
+      const i = (y * w + x) * 4;
+      if (d[i + 3] === 0) {
+        d[i] = rgb[0];
+        d[i + 1] = rgb[1];
+        d[i + 2] = rgb[2];
+        d[i + 3] = fillA;
+      }
+    };
+    for (let x = 0; x < w; x++) {
+      let top = -1;
+      let bot = -1;
+      for (let y = 0; y < h; y++) {
+        if (d[(y * w + x) * 4 + 3] > 0) {
+          if (top < 0) top = y;
+          bot = y;
+        }
+      }
+      if (top < 0) continue;
+      for (let y = top; y <= bot; y++) paint(x, y);
+    }
+    ctx.putImageData(img, 0, 0);
+    this.joinNearbyZonePieces(ctx, w, h, rgb, fillA);
+  }
+
+  joinNearbyZonePieces(ctx, w, h, rgb, fillA) {
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    const seen = new Uint8Array(w * h);
+    const comps = [];
+    const stack = [];
+    const filled = (x, y) => d[(y * w + x) * 4 + 3] > 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const start = y * w + x;
+        if (seen[start] || !filled(x, y)) continue;
+        const pixels = [];
+        seen[start] = 1;
+        stack.push(start);
+        while (stack.length) {
+          const idx = stack.pop();
+          pixels.push(idx);
+          const cx = idx % w;
+          const cy = (idx - cx) / w;
+          const neigh = [[cx - 1, cy], [cx + 1, cy], [cx, cy - 1], [cx, cy + 1]];
+          for (const [nx, ny] of neigh) {
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            const nidx = ny * w + nx;
+            if (seen[nidx] || !filled(nx, ny)) continue;
+            seen[nidx] = 1;
+            stack.push(nidx);
+          }
+        }
+        comps.push(pixels);
+      }
+    }
+    // Date-line splits are one region on the globe. Merge components that
+    // touch opposite edges on the same row.
+    const parent = comps.map((_, i) => i);
+    const find = (a) => {
+      while (parent[a] !== a) {
+        parent[a] = parent[parent[a]];
+        a = parent[a];
+      }
+      return a;
+    };
+    const owner = new Int32Array(w * h);
+    owner.fill(-1);
+    comps.forEach((pixels, i) => {
+      for (const idx of pixels) owner[idx] = i;
+    });
+    for (let y = 0; y < h; y++) {
+      const left = owner[y * w];
+      const right = owner[y * w + (w - 1)];
+      if (left >= 0 && right >= 0) {
+        const a = find(left);
+        const b = find(right);
+        if (a !== b) parent[b] = a;
+      }
+    }
+    const groups = new Map();
+    comps.forEach((pixels, i) => {
+      const r = find(i);
+      if (!groups.has(r)) groups.set(r, []);
+      const bucket = groups.get(r);
+      for (const idx of pixels) bucket.push(idx);
+    });
+    const regions = [...groups.values()];
+    if (regions.length < 2) return;
+    const maxGap = Math.round((12 / 360) * w);
+    const paint = (x, y) => {
+      if (x < 0 || y < 0 || x >= w || y >= h) return;
+      const i = (y * w + x) * 4;
+      if (d[i + 3] === 0) {
+        d[i] = rgb[0];
+        d[i + 1] = rgb[1];
+        d[i + 2] = rgb[2];
+        d[i + 3] = fillA;
+      }
+    };
+    const bounds = regions.map((pixels) => {
+      let minX = w, maxX = 0;
+      for (const idx of pixels) {
+        const x = idx % w;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+      }
+      return { minX, maxX, pixels };
+    });
+    for (let i = 0; i < bounds.length; i++) {
+      for (let j = i + 1; j < bounds.length; j++) {
+        const a = bounds[i];
+        const b = bounds[j];
+        let gap = 0;
+        let fromRight = true;
+        if (b.minX > a.maxX) gap = b.minX - a.maxX;
+        else if (a.minX > b.maxX) { gap = a.minX - b.maxX; fromRight = false; }
+        else continue;
+        if (gap <= 1 || gap > maxGap) continue;
+        const left = fromRight ? a : b;
+        const right = fromRight ? b : a;
+        // nearest pixels on the facing edges
+        let best = null;
+        const leftEdge = [];
+        const rightEdge = [];
+        for (const idx of left.pixels) if (idx % w === left.maxX) leftEdge.push(idx);
+        for (const idx of right.pixels) if (idx % w === right.minX) rightEdge.push(idx);
+        for (const li of leftEdge) {
+          const lx = li % w;
+          const ly = (li - lx) / w;
+          for (const ri of rightEdge) {
+            const rx = ri % w;
+            const ry = (ri - rx) / w;
+            const dist = Math.abs(rx - lx) + Math.abs(ry - ly);
+            if (!best || dist < best.dist) best = { dist, lx, ly, rx, ry };
+          }
+        }
+        if (!best) continue;
+        const steps = Math.max(Math.abs(best.rx - best.lx), Math.abs(best.ry - best.ly), 1);
+        for (let s = 0; s <= steps; s++) {
+          const x = Math.round(best.lx + (best.rx - best.lx) * (s / steps));
+          const y = Math.round(best.ly + (best.ry - best.ly) * (s / steps));
+          for (let oy = -2; oy <= 2; oy++) paint(x, y + oy);
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
   }
 
   showZoneHighlight(feature) {
