@@ -308,6 +308,8 @@ export class GlobeView {
     this.globe.add(this.countryLines);
 
     this.themeHex = "#1a8cff";
+    // Colour of the tapped country / time-zone fill. null = follow the theme colour (original behaviour).
+    this.highlightHex = null;
     this.highlightedZone = null;
     this.highlightMode = null;
 
@@ -401,6 +403,15 @@ export class GlobeView {
   setTheme(hex) {
     const color = new THREE.Color(hex);
     this.themeHex = "#" + color.getHexString();
+    if (this.highlightedZone && this.highlightCanvas) {
+      if (this.highlightMode === "country") this.drawCountryHighlight(this.highlightedZone);
+      else this.drawZoneHighlight(this.highlightedZone);
+    }
+    this.requestRender();
+  }
+
+  setHighlightColour(hex) {
+    this.highlightHex = hex ? "#" + new THREE.Color(hex).getHexString() : null;
     if (this.highlightedZone && this.highlightCanvas) {
       if (this.highlightMode === "country") this.drawCountryHighlight(this.highlightedZone);
       else this.drawZoneHighlight(this.highlightedZone);
@@ -610,7 +621,7 @@ export class GlobeView {
     ctx.clearRect(0, 0, w, h);
     if (!feature) return;
     const features = this.featuresForZone(feature);
-    const hex = this.themeHex.replace("#", "");
+    const hex = (this.highlightHex || this.themeHex).replace("#", "");
     const rgb = [
       parseInt(hex.slice(0, 2), 16),
       parseInt(hex.slice(2, 4), 16),
@@ -851,7 +862,7 @@ export class GlobeView {
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     if (!feature) return;
-    const hex = this.themeHex.replace("#", "");
+    const hex = (this.highlightHex || this.themeHex).replace("#", "");
     const rgb = [
       parseInt(hex.slice(0, 2), 16),
       parseInt(hex.slice(2, 4), 16),

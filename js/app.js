@@ -52,6 +52,8 @@ const DEFAULT_SETTINGS = {
   globeDay: DEFAULT_GLOBE_DAY,
   // null = not chosen: follow the theme, except a very dark theme gets a light readable outline.
   outlineColor: null,
+  // null = not chosen: the globe highlight uses the theme colour, as before.
+  highlightColor: null,
 };
 const PRESET_COLORS = [
   "#1a8cff", "#5856d6", "#34c759", "#00c7be", "#ff9500", "#ff3b30",
@@ -292,10 +294,20 @@ function outlineColorInUse() {
   return state.settings.theme;
 }
 
+function highlightColorInUse() {
+  const chosen = state.settings.highlightColor;
+  if (typeof chosen === "string" && /^#[0-9a-f]{6}$/i.test(chosen)) return chosen.toLowerCase();
+  return String(state.settings.theme).toLowerCase();
+}
+
 function applyGlobeColours(globe) {
   if (!globe) return;
   globe.setTheme(state.settings.theme);
   globe.setOutline(outlineColorInUse());
+  if (globe.setHighlightColour) {
+    const chosen = state.settings.highlightColor;
+    globe.setHighlightColour(typeof chosen === "string" && /^#[0-9a-f]{6}$/i.test(chosen) ? chosen : null);
+  }
 }
 
 function hexHueSatLight(hex) {
@@ -1304,69 +1316,137 @@ function resetSettings() {
   hideSettingsGlobePreview();
 }
 
+// Which settings panels are open. Not saved: everything starts closed when Settings opens.
+const settingsUi = { colour: null, wheel: false, menu: null };
+
+function resetSettingsUi() {
+  settingsUi.colour = null;
+  settingsUi.wheel = false;
+  settingsUi.menu = null;
+}
+
+function rerenderSettingsKeepScroll() {
+  const body = $("settings-body");
+  const top = body.scrollTop;
+  renderSettings();
+  body.scrollTop = top;
+}
+
+const CHEVRON_DOWN = `<svg class="set-chev" viewBox="0 0 12 8" aria-hidden="true"><path d="M1 1.5 6 6.5l5-5"/></svg>`;
+
+function colourValueHtml(hex, note) {
+  return `<span class="set-value"><span class="colour-chip" style="background:${hex}"></span><small class="set-hex">${hex}${note || ""}</small>${CHEVRON_DOWN}</span>`;
+}
+
+function colourWheelHtml() {
+  return `
+    <div class="wheel-toggle-row">
+      <button type="button" class="wheel-toggle ${settingsUi.wheel ? "open" : ""}" data-wheel-toggle aria-expanded="${settingsUi.wheel}"><span>${settingsUi.wheel ? "Hide colour wheel" : "Colour wheel"}</span>${CHEVRON_DOWN}</button>
+    </div>
+    ${settingsUi.wheel ? `
+    <div class="mixer colour-mixer">
+      <div class="colour-wheel-wrap">
+        <canvas id="colour-wheel" class="colour-wheel" width="440" height="440" aria-label="Colour wheel"></canvas>
+      </div>
+      <p class="mixer-fine">Fine adjustment</p>
+      <label>Hue <input id="theme-h" type="range" min="0" max="360" value="210" /></label>
+      <label>Saturation <input id="theme-s" type="range" min="0" max="100" value="100" /></label>
+      <label>Lightness <input id="theme-l" type="range" min="10" max="80" value="55" /></label>
+    </div>` : ""}`;
+}
+
+function themeColourOf(target) {
+  if (target === "outline") return outlineColorInUse();
+  if (target === "highlight") return highlightColorInUse();
+  return String(state.settings.theme).toLowerCase();
+}
+
+function outlineNote() {
+  const o = state.settings.outlineColor;
+  if (!o) return " (auto)";
+  return o === "theme" ? " (theme)" : "";
+}
+
 function renderSettings() {
   const s = state.settings;
-  const fixed = cityById(s.fixedCityId);
+  const iconId = normalizeTimeBarIcon(s.timeBarIcon);
+  const iconLabel = TIMEBAR_ICONS.find((i) => i.id === iconId)?.label || "Airplane";
+  const schemeBlueOnWhite = s.planeScheme === "blue-on-white";
+  const outlineHex = outlineColorInUse();
+  const highlightHex = highlightColorInUse();
+  const panel = settingsUi.colour;
+  const themePanel = panel === "theme" ? `
+      <div class="colour-panel" data-panel="theme">
+        <div class="swatches">
+          ${PRESET_COLORS.map((c) => `<button type="button" class="swatch ${String(s.theme).toLowerCase() === c ? "selected" : ""}" data-color="${c}" style="background:${c}" aria-label="Theme ${c}"></button>`).join("")}
+        </div>
+        ${colourWheelHtml()}
+      </div>` : "";
+  const outlinePanel = panel === "outline" ? `
+      <div class="colour-panel" data-panel="outline">
+        <div class="outline-controls">
+          <input id="set-outline-color" type="color" value="${outlineHex}" aria-label="Globe outline colour" />
+          <div class="swatches outline-swatches">
+            ${["#e6e6e6", "#d4af37", "#ffffff", "#1a8cff", "#ff9500", "#8e8e93"].map((c) => `<button type="button" class="swatch ${outlineHex === c ? "selected" : ""}" data-outline="${c}" style="background:${c}" aria-label="Outline ${c}"></button>`).join("")}
+          </div>
+          <button type="button" id="btn-outline-match" class="outline-match">Match theme colour</button>
+        </div>
+        ${colourWheelHtml()}
+      </div>` : "";
+  const highlightPanel = panel === "highlight" ? `
+      <div class="colour-panel" data-panel="highlight">
+        <div class="outline-controls">
+          <input id="set-highlight-color" type="color" value="${highlightHex}" aria-label="Globe highlight colour" />
+          <div class="swatches outline-swatches">
+            ${["#ff9500", "#ff3b30", "#ff2d55", "#34c759", "#d4af37", "#af52de", "#1a8cff", "#ffffff"].map((c) => `<button type="button" class="swatch ${highlightHex === c ? "selected" : ""}" data-highlight="${c}" style="background:${c}" aria-label="Highlight ${c}"></button>`).join("")}
+          </div>
+          <button type="button" id="btn-highlight-match" class="outline-match">Match theme colour</button>
+        </div>
+        ${colourWheelHtml()}
+      </div>` : "";
   $("settings-body").innerHTML = `
     <div class="set-group">
-      <div class="set-row"><span>Theme Color</span><small id="theme-hex">${s.theme}</small></div>
-      <div class="theme-preview"></div>
-      <div class="swatches">
-        ${PRESET_COLORS.map((c) => `<button type="button" class="swatch" data-color="${c}" style="background:${c}"></button>`).join("")}
-      </div>
-      <div class="mixer">
-        <div class="colour-wheel-wrap">
-          <span>Colour wheel</span>
-          <canvas id="colour-wheel" class="colour-wheel" width="440" height="440" aria-label="Colour wheel"></canvas>
-        </div>
-        <p class="mixer-fine">Fine adjustment</p>
-        <label>Hue <input id="theme-h" type="range" min="0" max="360" value="210" /></label>
-        <label>Saturation <input id="theme-s" type="range" min="0" max="100" value="100" /></label>
-        <label>Lightness <input id="theme-l" type="range" min="10" max="80" value="55" /></label>
-      </div>
-    </div>
-    <div class="set-group">
-      <div class="set-row"><span>Globe Outline Colour<small>Country and time-zone lines</small></span><small id="outline-hex">${outlineColorInUse()}${state.settings.outlineColor ? (state.settings.outlineColor === "theme" ? " (theme)" : "") : " (auto)"}</small></div>
-      <div class="outline-controls">
-        <input id="set-outline-color" type="color" value="${outlineColorInUse()}" aria-label="Globe outline colour" />
-        <div class="swatches outline-swatches">
-          ${["#e6e6e6", "#d4af37", "#ffffff", "#1a8cff", "#ff9500", "#8e8e93"].map((c) => `<button type="button" class="swatch ${outlineColorInUse() === c ? "selected" : ""}" data-outline="${c}" style="background:${c}" aria-label="Outline ${c}"></button>`).join("")}
-        </div>
-        <button type="button" id="btn-outline-match" class="outline-match">Match theme colour</button>
-      </div>
+      <button type="button" class="set-row set-disclosure ${panel === "theme" ? "open" : ""}" data-colour-toggle="theme" aria-expanded="${panel === "theme"}"><span>Theme Color</span>${colourValueHtml(String(s.theme).toLowerCase())}</button>
+      ${themePanel}
+      <button type="button" class="set-row set-disclosure ${panel === "outline" ? "open" : ""}" data-colour-toggle="outline" aria-expanded="${panel === "outline"}"><span>Globe Outline Colour<small>Country and time-zone lines</small></span><span class="set-value"><span class="colour-chip" style="background:${outlineHex}"></span><small class="set-hex" id="outline-hex">${outlineHex}${outlineNote()}</small>${CHEVRON_DOWN}</span></button>
+      ${outlinePanel}
+      <button type="button" class="set-row set-disclosure ${panel === "highlight" ? "open" : ""}" data-colour-toggle="highlight" aria-expanded="${panel === "highlight"}"><span>Globe Highlight Colour<small>Tapped country or time zone</small></span><span class="set-value"><span class="colour-chip" style="background:${highlightHex}"></span><small class="set-hex" id="highlight-hex">${highlightHex}${s.highlightColor ? "" : " (theme)"}</small>${CHEVRON_DOWN}</span></button>
+      ${highlightPanel}
     </div>
     <div class="set-group">
       <label class="set-row"><span>Time Bar<small>Display</small></span><input id="set-timebar" type="checkbox" ${s.timeBar ? "checked" : ""} /></label>
       <label class="set-row"><span>Position</span>
-        <select id="set-pos"><option value="right" ${s.timeBarPosition === "right" ? "selected" : ""}>Right</option><option value="left" ${s.timeBarPosition === "left" ? "selected" : ""}>Left</option></select>
+        <select id="set-pos" class="set-select"><option value="right" ${s.timeBarPosition === "right" ? "selected" : ""}>Right</option><option value="left" ${s.timeBarPosition === "left" ? "selected" : ""}>Left</option></select>
       </label>
-      <div class="set-row"><span>Icon<small>Shown on the side time bar</small></span></div>
-      <div class="icon-picker" role="radiogroup" aria-label="Time bar icon">
+      <div class="set-row"><span>Icon<small>Shown on the side time bar</small></span>
+        <button type="button" class="set-drop ${settingsUi.menu === "icon" ? "open" : ""}" data-menu-toggle="icon" aria-haspopup="listbox" aria-expanded="${settingsUi.menu === "icon"}"><span class="drop-icon">${timeBarIconSvg(iconId)}</span><span>${iconLabel}</span>${CHEVRON_DOWN}</button>
+      </div>
+      ${settingsUi.menu === "icon" ? `
+      <div class="drop-list" role="listbox" aria-label="Time bar icon">
         ${TIMEBAR_ICONS.map((ic) => {
-          const active = normalizeTimeBarIcon(s.timeBarIcon) === ic.id;
-          return `<button type="button" class="icon-choice ${active ? "selected" : ""}" data-icon="${ic.id}" role="radio" aria-checked="${active}" aria-label="${ic.label}">${timeBarIconSvg(ic.id)}<span>${ic.label}</span></button>`;
+          const active = iconId === ic.id;
+          return `<button type="button" class="drop-option ${active ? "selected" : ""}" data-icon="${ic.id}" role="option" aria-selected="${active}"><span class="drop-icon">${timeBarIconSvg(ic.id)}</span><span>${ic.label}</span><span class="drop-check">${active ? "✓" : ""}</span></button>`;
         }).join("")}
+      </div>` : ""}
+      <div class="set-row"><span>Aeroplane colours<small>Same scheme on the time bar and here</small></span>
+        <button type="button" class="set-drop ${settingsUi.menu === "scheme" ? "open" : ""}" data-menu-toggle="scheme" aria-haspopup="listbox" aria-expanded="${settingsUi.menu === "scheme"}"><span class="plane-mini ${schemeBlueOnWhite ? "blue-on-white" : "white-on-blue"}">${planeSvg()}</span><span>${schemeBlueOnWhite ? "Blue on white" : "White on blue"}</span>${CHEVRON_DOWN}</button>
       </div>
-      <div class="set-row"><span>Aeroplane colours<small>Same scheme on the time bar and here</small></span></div>
-      <div class="plane-scheme-picker" role="radiogroup" aria-label="Aeroplane colours">
-        <button type="button" class="plane-scheme-choice ${s.planeScheme !== "blue-on-white" ? "selected" : ""}" data-plane-scheme="white-on-blue" role="radio" aria-checked="${s.planeScheme !== "blue-on-white"}">
-          <span class="plane-scheme-swatch white-on-blue">${planeSvg()}</span>
-          <span>White on blue</span>
-        </button>
-        <button type="button" class="plane-scheme-choice ${s.planeScheme === "blue-on-white" ? "selected" : ""}" data-plane-scheme="blue-on-white" role="radio" aria-checked="${s.planeScheme === "blue-on-white"}">
-          <span class="plane-scheme-swatch blue-on-white">${planeSvg()}</span>
-          <span>Blue on white</span>
-        </button>
-      </div>
+      ${settingsUi.menu === "scheme" ? `
+      <div class="drop-list" role="listbox" aria-label="Aeroplane colours">
+        ${[["white-on-blue", "White on blue"], ["blue-on-white", "Blue on white"]].map(([id, label]) => {
+          const active = (id === "blue-on-white") === schemeBlueOnWhite;
+          return `<button type="button" class="drop-option ${active ? "selected" : ""}" data-plane-scheme="${id}" role="option" aria-selected="${active}"><span class="plane-mini ${id}">${planeSvg()}</span><span>${label}</span><span class="drop-check">${active ? "✓" : ""}</span></button>`;
+        }).join("")}
+      </div>` : ""}
     </div>
     <div class="set-group">
       <div class="set-row"><span>Globe daytime<small>Dark grey is the default</small></span><small id="globe-day-label">${globeDayLabel(s.globeDay)}</small></div>
-      <div class="mixer">
+      <div class="mixer globe-day-mixer">
         <label>Daytime brightness
           <input id="set-globe-day" type="range" min="${Math.round(GLOBE_DAY_MIN * 1000)}" max="${Math.round(GLOBE_DAY_MAX * 1000)}" step="1" value="${Math.round(clampGlobeDay(s.globeDay) * 1000)}" />
         </label>
-        <div class="globe-day-preview" id="globe-day-preview" style="background:${globeDayCss(s.globeDay)}"></div>
-        <div class="globe-day-presets">
+        <div class="globe-day-line">
+          <div class="globe-day-preview" id="globe-day-preview" style="background:${globeDayCss(s.globeDay)}"></div>
           <button type="button" class="globe-day-preset ${Math.abs(clampGlobeDay(s.globeDay) - DEFAULT_GLOBE_DAY) < 0.002 ? "selected" : ""}" data-globe-day="${DEFAULT_GLOBE_DAY}">Dark grey</button>
           <button type="button" class="globe-day-preset ${Math.abs(clampGlobeDay(s.globeDay) - LIGHT_GREY_GLOBE_DAY) < 0.002 ? "selected" : ""}" id="btn-globe-day-light" data-globe-day="${LIGHT_GREY_GLOBE_DAY}">Light grey</button>
         </div>
@@ -1379,14 +1459,14 @@ function renderSettings() {
       <label class="set-row"><span>Sun and moon icons<small>Show under each time</small></span><input id="set-sunmoon" type="checkbox" ${s.showSunMoon !== false ? "checked" : ""} /></label>
       <label class="set-row"><span>Fixed City<small>Keeps the top city in place while the other cities scroll</small></span><input id="set-fixed" type="checkbox" ${s.fixedCity ? "checked" : ""} /></label>
       <label class="set-row"><span>Fixed city name</span>
-        <select id="set-fixed-city">
+        <select id="set-fixed-city" class="set-select">
           ${[cityById(s.fixedCityId), cityById(108410), ...state.cityIds.map(cityById)].filter(Boolean).filter((c, i, arr) => arr.findIndex((x) => x.id === c.id) === i).map((c) => `<option value="${c.id}" ${s.fixedCityId === c.id ? "selected" : ""}>${c.name}</option>`).join("")}
         </select>
       </label>
       <div class="set-row"><span>Any other city<small>Search all cities</small></span><button type="button" id="btn-fixed-search" class="outline-match">Choose city</button></div>
     </div>
     <div class="set-group">
-      <div class="set-row"><span>Works offline after it is added to the Home Screen, including the globe.</span></div>
+      <div class="set-row set-note"><span>Works offline after it is added to the Home Screen, including the globe.</span></div>
       <div class="set-row">
         <button type="button" id="btn-reset-settings" class="reset-settings">Reset settings</button>
       </div>
@@ -1429,7 +1509,7 @@ function hslToHex(h, s, l) {
 }
 
 function syncMixerFromTheme() {
-  const hsl = hexToHsl(state.settings.theme);
+  const hsl = hexToHsl(themeColourOf(settingsUi.colour || "theme"));
   const hue = Math.round(hsl.h) % 360;
   if ($("theme-h")) $("theme-h").value = String(hue);
   if ($("theme-s")) $("theme-s").value = String(Math.round(hsl.s));
@@ -1489,7 +1569,7 @@ function drawColourWheel() {
     wheelCache = { light, image };
   }
   ctx.putImageData(wheelCache.image, 0, 0);
-  const hsl = hexToHsl(state.settings.theme);
+  const hsl = hexToHsl(themeColourOf(settingsUi.colour || "theme"));
   const angle = (hsl.h * Math.PI) / 180;
   const markerR = (Math.max(0, Math.min(100, hsl.s)) / 100) * radius;
   const mx = cx + Math.cos(angle) * markerR;
@@ -1510,8 +1590,46 @@ function setTheme(hex) {
   state.settings.theme = hex;
   save();
   applyChrome();
-  if (!$("sheet-settings").hidden) syncMixerFromTheme();
+  if (!$("sheet-settings").hidden) {
+    syncMixerFromTheme();
+    updateColourLabels();
+    document.querySelectorAll("[data-panel='theme'] [data-color]").forEach((b) => b.classList.toggle("selected", b.dataset.color === String(hex).toLowerCase()));
+  }
   else renderSettings();
+}
+
+// Apply a colour to whichever colour panel is open (theme, outline or highlight).
+function setActiveColour(hex) {
+  hex = String(hex).toLowerCase();
+  const target = settingsUi.colour || "theme";
+  if (target === "theme") {
+    setTheme(hex);
+    return;
+  }
+  if (target === "outline") state.settings.outlineColor = hex;
+  else state.settings.highlightColor = hex;
+  save();
+  applyChrome();
+  updateColourLabels();
+  syncMixerFromTheme();
+}
+
+function updateColourLabels() {
+  const oh = $("outline-hex");
+  if (oh) oh.textContent = outlineColorInUse() + outlineNote();
+  const hh = $("highlight-hex");
+  if (hh) hh.textContent = highlightColorInUse() + (state.settings.highlightColor ? "" : " (theme)");
+  document.querySelectorAll("[data-colour-toggle]").forEach((btn) => {
+    const chip = btn.querySelector(".colour-chip");
+    const hexEl = btn.querySelector(".set-hex");
+    const hex = themeColourOf(btn.dataset.colourToggle);
+    if (chip) chip.style.background = hex;
+    if (hexEl && btn.dataset.colourToggle === "theme") hexEl.textContent = hex;
+  });
+  const oc = $("set-outline-color");
+  if (oc) oc.value = outlineColorInUse();
+  const hc = $("set-highlight-color");
+  if (hc) hc.value = highlightColorInUse();
 }
 
 function applyWheelPointer(canvas, clientX, clientY) {
@@ -1528,7 +1646,7 @@ function applyWheelPointer(canvas, clientX, clientY) {
   if (hue < 0) hue += 360;
   const sat = Math.max(0, Math.min(100, (Math.min(dist, radius) / radius) * 100));
   const light = Number($("theme-l")?.value || 55);
-  setTheme(hslToHex(hue, sat, light));
+  setActiveColour(hslToHex(hue, sat, light));
 }
 
 function renderPicker() {
@@ -2036,6 +2154,7 @@ function bindUi() {
     renderList();
   });
   $("btn-settings").addEventListener("click", () => {
+    resetSettingsUi();
     renderSettings();
     $("sheet-settings").hidden = false;
   });
@@ -2069,7 +2188,7 @@ function bindUi() {
   };
   $("settings-body").addEventListener("input", (e) => {
     if (e.target.id === "theme-h" || e.target.id === "theme-s" || e.target.id === "theme-l") {
-      setTheme(hslToHex(Number($("theme-h").value), Number($("theme-s").value), Number($("theme-l").value)));
+      setActiveColour(hslToHex(Number($("theme-h").value), Number($("theme-s").value), Number($("theme-l").value)));
     }
     if (e.target.id === "set-globe-day") {
       applyGlobeDay(Number(e.target.value) / 1000);
@@ -2078,8 +2197,11 @@ function bindUi() {
     applySettingControl(e);
     if (e.target.id === "set-outline-color") {
       state.settings.outlineColor = e.target.value.toLowerCase();
-      const label = $("outline-hex");
-      if (label) label.textContent = state.settings.outlineColor;
+      updateColourLabels();
+    }
+    if (e.target.id === "set-highlight-color") {
+      state.settings.highlightColor = e.target.value.toLowerCase();
+      updateColourLabels();
     }
     save();
     applyChrome();
@@ -2093,6 +2215,42 @@ function bindUi() {
     }
   });
   $("settings-body").addEventListener("click", (e) => {
+    const colourToggle = e.target.closest("[data-colour-toggle]");
+    if (colourToggle) {
+      const which = colourToggle.dataset.colourToggle;
+      settingsUi.colour = settingsUi.colour === which ? null : which;
+      settingsUi.wheel = false;
+      settingsUi.menu = null;
+      rerenderSettingsKeepScroll();
+      return;
+    }
+    if (e.target.closest("[data-wheel-toggle]")) {
+      settingsUi.wheel = !settingsUi.wheel;
+      rerenderSettingsKeepScroll();
+      return;
+    }
+    const menuToggle = e.target.closest("[data-menu-toggle]");
+    if (menuToggle) {
+      const which = menuToggle.dataset.menuToggle;
+      settingsUi.menu = settingsUi.menu === which ? null : which;
+      rerenderSettingsKeepScroll();
+      return;
+    }
+    const highlightSwatch = e.target.closest("[data-highlight]");
+    if (highlightSwatch) {
+      state.settings.highlightColor = highlightSwatch.dataset.highlight;
+      save();
+      applyChrome();
+      rerenderSettingsKeepScroll();
+      return;
+    }
+    if (e.target.closest("#btn-highlight-match")) {
+      state.settings.highlightColor = null;
+      save();
+      applyChrome();
+      rerenderSettingsKeepScroll();
+      return;
+    }
     const outlineSwatch = e.target.closest("[data-outline]");
     if (outlineSwatch) {
       state.settings.outlineColor = outlineSwatch.dataset.outline;
@@ -2120,6 +2278,7 @@ function bindUi() {
     }
     if (e.target.closest("#btn-reset-settings")) {
       hideSettingsGlobePreview();
+      resetSettingsUi();
       resetSettings();
       return;
     }
@@ -2133,17 +2292,19 @@ function bindUi() {
     const iconChoice = e.target.closest("[data-icon]");
     if (iconChoice) {
       state.settings.timeBarIcon = iconChoice.dataset.icon;
+      settingsUi.menu = null;
       save();
       applyChrome();
       renderTimeBar();
-      renderSettings();
+      rerenderSettingsKeepScroll();
     }
     const planeScheme = e.target.closest("[data-plane-scheme]");
     if (planeScheme) {
       state.settings.planeScheme = planeScheme.dataset.planeScheme;
+      settingsUi.menu = null;
       save();
       applyChrome();
-      renderSettings();
+      rerenderSettingsKeepScroll();
     }
   });
   let wheelDragging = false;
