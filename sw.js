@@ -1,4 +1,4 @@
-const CACHE = "world-clock-v38";
+const CACHE = "world-clock-v39";
 const DATA_CACHE = "world-clock-data-v1";
 const KEEP_CACHES = new Set([CACHE, DATA_CACHE]);
 

@@ -140,9 +140,7 @@ body.timebar-off .city-list { padding-left: 0; padding-right: 0; }
   border-bottom: 1px solid var(--line);
   position: relative;
 }
-.row.night {
-  background: #d9dde3;
-}
+/* Nighttime colouration off: night rows look exactly like daytime rows. */
 body.night-bg .row.night,
 body.night-bg .row.local.night {
   background: #4a4a4a;
@@ -340,8 +338,8 @@ body.timebar-off .timebar { display: none; }
 }
 body.plane-blue-on-white .timebar-track { color: var(--theme); }
 .timebar-mark {
-  height: 64px;
-  flex: 0 0 64px;
+  height: 128px;
+  flex: 0 0 128px;
   opacity: 0.95;
   display: flex;
   align-items: center;
@@ -349,7 +347,8 @@ body.plane-blue-on-white .timebar-track { color: var(--theme); }
   width: 100%;
   transition: opacity 0.12s ease;
 }
-.timebar.dragging .timebar-mark { opacity: 0.52; }
+.timebar.dragging .timebar-mark,
+.timebar.coasting .timebar-mark { opacity: 0.52; }
 .timebar-mark svg { width: 28px; height: 28px; fill: #ffffff; }
 body.plane-blue-on-white .timebar-mark svg { fill: var(--theme); }
 
@@ -410,7 +409,7 @@ body.plane-blue-on-white .timebar-mark svg { fill: var(--theme); }
   background: var(--card);
   border-bottom: 1px solid var(--line);
 }
-.row-shell:has(.row.night) { background: #d9dde3; }
+/* (edit mode) night shells follow the same rule: daytime look unless night colouring is on. */
 body.night-bg .row-shell:has(.row.night) { background: #4a4a4a; }
 body.night-bg .row-shell:has(.row.night) .handle { color: #eaeaea; }
 .row-shell:has(.row.overlap-selected) { background: rgb(52, 104, 157); }

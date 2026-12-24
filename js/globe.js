@@ -232,8 +232,14 @@ function dayColour(level) {
   return new THREE.Vector3(v, Math.min(1, v * 1.015), Math.min(1, v * 1.04));
 }
 
+function lineGeometryFromPositions(positions) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  return geometry;
+}
+
 export class GlobeView {
-  constructor(canvas, { countries, timezones, tzBoundaries, onPick, onFlickBack, interactive = true }) {
+  constructor(canvas, { countries, timezones, tzBoundaries, onPick, onFlickBack, interactive = true, previewLines = null }) {
     this.canvas = canvas;
     this.onPick = onPick;
     this.onFlickBack = onFlickBack;
@@ -280,7 +286,7 @@ export class GlobeView {
       depthWrite: false,
     });
     this.countryLines = new THREE.LineSegments(
-      buildLineSegments(this.countries, 1.006),
+      previewLines ? lineGeometryFromPositions(previewLines.country) : buildLineSegments(this.countries, 1.006),
       this.countryMaterial
     );
     this.countryLines.renderOrder = 2;
@@ -293,7 +299,7 @@ export class GlobeView {
       depthWrite: false,
     });
     this.zoneLines = new THREE.LineSegments(
-      buildLineSegments(this.tzBoundaries, 1.0045),
+      previewLines ? lineGeometryFromPositions(previewLines.zone) : buildLineSegments(this.tzBoundaries, 1.0045),
       this.zoneMaterial
     );
     this.zoneLines.renderOrder = 1;

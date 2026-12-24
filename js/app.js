@@ -358,7 +358,7 @@ function applyChrome() {
     state.globe.setDayLight(state.settings.globeDay);
     state.globe.setInstant(displayedMs());
   }
-  if (state.settingsGlobe) {
+  if (state.settingsGlobe && !$("settings-globe-preview").hidden && !$("sheet-settings").hidden) {
     syncSettingsPreviewGlobe();
   }
 }
@@ -434,12 +434,20 @@ function moonSvg(ms, lat) {
   return `<svg viewBox="0 0 24 24" aria-hidden="true" data-phase="${phase.toFixed(3)}" data-illum="${illumination.toFixed(3)}" data-south="${southern ? "1" : "0"}" data-phase-name="${name}"><circle class="moon-dark" cx="${cx}" cy="${cy}" r="${r}"/>${lit}</svg>`;
 }
 
-const TIMEBAR_MARK_STEP = 64;
+// Pictograms are spaced 128px apart (was 64px), so half as many show on the bar.
+const TIMEBAR_MARK_STEP = 128;
+// Dragging the bar by this many pixels moves the displayed time by one hour.
+const TIMEBAR_PX_PER_HOUR = 28;
 const timeBarAnim = {
   offset: 0,
   dragging: false,
   dragBaseOffset: 0,
   lastIcon: null,
+  inertiaId: 0,
+  velocity: 0, // px per ms, positive = downward
+  samples: [],
+  anchorOffset: 0,
+  anchorHours: 0,
 };
 
 function applyTimeBarTransform() {
@@ -461,7 +469,9 @@ function renderTimeBar() {
   timeBarAnim.lastIcon = iconId;
   const svg = timeBarIconSvg(iconId);
   const marks = [];
-  for (let i = 0; i < 20; i += 1) {
+  // Enough marks to cover the tallest bar plus one step of travel on each side.
+  const markCount = Math.ceil((window.innerHeight || 900) / TIMEBAR_MARK_STEP) + 3;
+  for (let i = 0; i < markCount; i += 1) {
     marks.push(`<div class="timebar-mark">${svg}</div>`);
   }
   track.innerHTML = marks.join("");
@@ -1210,6 +1220,7 @@ function applyGlobeDay(level) {
 
 function syncSettingsPreviewGlobe() {
   if (!state.settingsGlobe) return;
+  if ($("settings-globe-preview").hidden || $("sheet-settings").hidden) return;
   applyGlobeColours(state.settingsGlobe);
   state.settingsGlobe.setDayLight(state.settings.globeDay);
   // Africa centred (lon ~20E -> rotY = -110 deg = -1.92 rad) with terminator running vertically through the middle of Africa.
@@ -1217,28 +1228,47 @@ function syncSettingsPreviewGlobe() {
   state.settingsGlobe.rotY = -1.92;
   state.settingsGlobe.applyRotation();
   state.settingsGlobe.setSunLonLat(110, 0);
-  state.settingsGlobe.resize();
-  state.settingsGlobe.renderNow();
+  const g = state.settingsGlobe;
+  const dst0 = $("settings-globe-copy");
+  if (!dst0) return;
+  // Size the offscreen globe exactly as the original on-screen preview canvas was sized.
+  const w = dst0.clientWidth || 390;
+  const h = dst0.clientHeight || 640;
+  g.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  g.renderer.setSize(w, h, false);
+  g.camera.aspect = w / h;
+  g.camera.updateProjectionMatrix();
+  g.renderNow();
+  const dst = dst0;
+  const src = g.renderer.domElement;
+  if (dst.width !== src.width || dst.height !== src.height) { dst.width = src.width; dst.height = src.height; }
+  dst.getContext("2d").drawImage(src, 0, 0);
 }
 
 let settingsPreviewInitPromise = null;
 async function ensureSettingsPreviewGlobe() {
-  const canvas = $("settings-globe-canvas");
+  const canvas = $("settings-globe-copy");
   if (!canvas) return;
   if (state.settingsGlobe) {
     syncSettingsPreviewGlobe();
     return;
   }
   if (!settingsPreviewInitPromise) {
-    settingsPreviewInitPromise = Promise.all([loadGlobeModule(), ensureGlobeData()]).then(([mod]) => {
+    settingsPreviewInitPromise = Promise.all([loadGlobeModule(), ensurePreviewLines()]).then(([mod, lines]) => {
       if (state.settingsGlobe) return;
-      const c = $("settings-globe-canvas");
-      if (!c || !state.countriesGeo || !state.timezonesGeo) return;
+      // Settings was closed while the preview was loading: do not build the preview
+      // globe now; it is built the next time the preview is opened.
+      if (!settingsOpen() || $("settings-globe-preview").hidden) return;
+      const c = document.createElement("canvas"); c.id = "settings-globe-canvas";
+      c.width = 716; c.height = 440;
+      if (!c || !lines) return;
+      const empty = { features: [] };
       state.settingsGlobe = new mod.GlobeView(c, {
-        countries: state.countriesGeo,
-        timezones: state.timezonesGeo,
-        tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo,
+        countries: state.countriesGeo || empty,
+        timezones: state.timezonesGeo || empty,
+        tzBoundaries: state.tzBoundariesGeo || state.timezonesGeo || empty,
         interactive: false,
+        previewLines: state.countriesGeo && state.timezonesGeo ? null : lines,
       });
       state.settingsGlobe.setPaused(true);
     }).finally(() => {
@@ -1254,6 +1284,7 @@ async function ensureSettingsPreviewGlobe() {
 function showSettingsGlobePreview() {
   const panel = $("settings-globe-preview");
   if (!panel) return;
+  runDeferredGlobeTakes();
   panel.hidden = false;
   ensureSettingsPreviewGlobe();
 }
@@ -1638,6 +1669,7 @@ function showZoneCard(hit) {
 
 let globeInitPromise = null;
 async function ensureGlobe() {
+  runDeferredGlobeTakes();
   if (state.globe) {
     state.globe.resize();
     state.globe.setPaused(!state.showGlobe);
@@ -1670,6 +1702,51 @@ async function ensureGlobe() {
   await globeInitPromise;
 }
 
+function stopTimeBarInertia() {
+  if (timeBarAnim.inertiaId) {
+    cancelAnimationFrame(timeBarAnim.inertiaId);
+    timeBarAnim.inertiaId = 0;
+  }
+  timeBarAnim.velocity = 0;
+}
+
+function applyTimeBarHoursFromOffset() {
+  const dy = timeBarAnim.offset - timeBarAnim.anchorOffset;
+  const next = timeBarAnim.anchorHours + Math.round(-dy / TIMEBAR_PX_PER_HOUR);
+  if (next !== state.offsetHours) {
+    state.offsetHours = next;
+    $("btn-now").classList.toggle("active", state.live && state.offsetHours === 0);
+    updateListTimes();
+  }
+}
+
+function startTimeBarInertia(velocity) {
+  stopTimeBarInertia();
+  // Ignore tiny releases; cap very fast flicks.
+  if (!Number.isFinite(velocity) || Math.abs(velocity) < 0.08) return;
+  timeBarAnim.velocity = Math.max(-6, Math.min(6, velocity));
+  const bar = $("timebar");
+  bar.classList.add("coasting");
+  let last = performance.now();
+  const DECAY_PER_MS = 0.0045; // velocity halves about every 150 ms
+  const step = (now) => {
+    const dt = Math.min(64, Math.max(0, now - last));
+    last = now;
+    timeBarAnim.offset += timeBarAnim.velocity * dt;
+    timeBarAnim.velocity *= Math.exp(-DECAY_PER_MS * dt);
+    applyTimeBarTransform();
+    applyTimeBarHoursFromOffset();
+    if (Math.abs(timeBarAnim.velocity) < 0.02) {
+      timeBarAnim.inertiaId = 0;
+      timeBarAnim.velocity = 0;
+      bar.classList.remove("coasting");
+      return;
+    }
+    timeBarAnim.inertiaId = requestAnimationFrame(step);
+  };
+  timeBarAnim.inertiaId = requestAnimationFrame(step);
+}
+
 function bindTimeBar() {
   const bar = $("timebar");
   let activeId = null;
@@ -1684,7 +1761,10 @@ function bindTimeBar() {
     startX = e.clientX;
     startY = e.clientY;
     startOffset = state.offsetHours;
+    stopTimeBarInertia();
+    bar.classList.remove("coasting");
     timeBarAnim.dragBaseOffset = timeBarAnim.offset;
+    timeBarAnim.samples = [{ y: e.clientY, t: performance.now() }];
     lock = null;
   });
 
@@ -1703,7 +1783,10 @@ function bindTimeBar() {
     if (lock === "vertical") {
       timeBarAnim.offset = timeBarAnim.dragBaseOffset + dy;
       applyTimeBarTransform();
-      const steps = Math.round(-dy / 28);
+      const now = performance.now();
+      timeBarAnim.samples.push({ y: e.clientY, t: now });
+      while (timeBarAnim.samples.length > 2 && now - timeBarAnim.samples[0].t > 120) timeBarAnim.samples.shift();
+      const steps = Math.round(-dy / TIMEBAR_PX_PER_HOUR);
       const next = startOffset + steps;
       if (next !== state.offsetHours) {
         state.offsetHours = next;
@@ -1721,6 +1804,22 @@ function bindTimeBar() {
     lock = null;
     timeBarAnim.dragging = false;
     bar.classList.remove("dragging");
+    if (finalLock === "vertical") {
+      // Coast on with the finger's release speed, then slow down.
+      const now = performance.now();
+      const samples = timeBarAnim.samples;
+      const last = samples[samples.length - 1];
+      let velocity = 0;
+      if (last && now - last.t < 80) {
+        const recent = samples.filter((sm) => last.t - sm.t <= 100);
+        const first = recent[0];
+        const dt = last.t - first.t;
+        if (dt >= 8) velocity = (last.y - first.y) / dt;
+      }
+      timeBarAnim.anchorHours = state.offsetHours;
+      timeBarAnim.anchorOffset = timeBarAnim.offset;
+      startTimeBarInertia(velocity);
+    }
     if (finalLock === "horizontal" && Math.abs(dx) >= 48) {
       if (!state.showGlobe && dx < 0) {
         state.showGlobe = true;
@@ -1945,7 +2044,10 @@ function bindUi() {
     $("sheet-settings").hidden = true;
     save();
     applyChrome();
-    renderList();
+    // Update the existing rows in place when the list structure is unchanged,
+    // instead of rebuilding every row (and its flag images) on each close.
+    updateListTimes();
+    scheduleDeferredGlobeTakes();
   };
   $("btn-settings-close").addEventListener("click", closeSettings);
   $("btn-settings-done").addEventListener("click", closeSettings);
@@ -2133,14 +2235,105 @@ function ensureAllCities() {
 }
 
 let globeDataPromise = null;
+// Parse the large globe GeoJSON files in a background worker so the main thread
+// stays responsive (e.g. closing Settings right after opening the globe preview).
+let jsonWorker = null;
+let jsonWorkerSeq = 0;
+const jsonWorkerPending = new Map();
+// Large results stay inside the worker until the main thread asks for them, so the
+// (expensive) transfer of parsed GeoJSON never lands while Settings is being closed.
+const deferredGlobeTakes = [];
+let globeTakeAllowed = false;
+function settingsOpen() {
+  const sheet = $("sheet-settings");
+  return !!sheet && !sheet.hidden;
+}
+function runDeferredGlobeTakes() {
+  globeTakeAllowed = true;
+  while (deferredGlobeTakes.length) deferredGlobeTakes.shift()();
+}
+function scheduleDeferredGlobeTakes() {
+  const idle = window.requestIdleCallback
+    ? (fn) => window.requestIdleCallback(fn, { timeout: 1500 })
+    : (fn) => setTimeout(fn, 300);
+  // Wait until the city list has been painted after closing, then take the data when idle.
+  requestAnimationFrame(() => requestAnimationFrame(() => idle(runDeferredGlobeTakes)));
+}
+function fetchJsonOffThread(url) {
+  if (typeof Worker === "undefined" || typeof Blob === "undefined") {
+    return fetch(url).then((r) => r.json());
+  }
+  try {
+    if (!jsonWorker) {
+      const src = "\nconst held = {};\nconst D = Math.PI / 180;\nconst MAXA = 1.5 * D;\nfunction walk(g, visit) {\n  if (!g) return;\n  const t = g.type;\n  if (t === \"Polygon\") { for (const r of g.coordinates) visit(r); }\n  else if (t === \"MultiPolygon\") { for (const p of g.coordinates) for (const r of p) visit(r); }\n  else if (t === \"LineString\") visit(g.coordinates);\n  else if (t === \"MultiLineString\") { for (const l of g.coordinates) visit(l); }\n}\nfunction arc(a, b, radius, out) {\n  let dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2];\n  if (dot > 1) dot = 1; else if (dot < -1) dot = -1;\n  const angle = Math.acos(dot);\n  if (angle <= MAXA || angle < 1e-9) { out.push(a[0]*radius, a[1]*radius, a[2]*radius, b[0]*radius, b[1]*radius, b[2]*radius); return; }\n  const steps = Math.ceil(angle / MAXA);\n  const invSin = 1 / Math.sin(angle);\n  let px = a[0]*radius, py = a[1]*radius, pz = a[2]*radius;\n  for (let s = 1; s <= steps; s++) {\n    let nx, ny, nz;\n    if (s === steps) { nx = b[0]*radius; ny = b[1]*radius; nz = b[2]*radius; }\n    else {\n      const t = s / steps;\n      const sa = Math.sin((1 - t) * angle) * invSin;\n      const sb = Math.sin(t * angle) * invSin;\n      let vx = a[0]*sa + b[0]*sb, vy = a[1]*sa + b[1]*sb, vz = a[2]*sa + b[2]*sb;\n      const l2 = vx*vx + vy*vy + vz*vz;\n      if (l2 < 1e-12) { vx = a[0]; vy = a[1]; vz = a[2]; }\n      else { const inv = radius / Math.sqrt(l2); vx *= inv; vy *= inv; vz *= inv; }\n      nx = vx; ny = vy; nz = vz;\n    }\n    out.push(px, py, pz, nx, ny, nz);\n    px = nx; py = ny; pz = nz;\n  }\n}\nfunction buildLines(fc, radius) {\n  const out = [];\n  const feats = (fc && fc.features) || [];\n  for (const f of feats) {\n    walk(f.geometry, (ring) => {\n      let hasPrev = false, prevLon = 0, prev = null;\n      for (let i = 0; i < ring.length; i++) {\n        const lon = ring[i][0], lat = ring[i][1];\n        const phi = (90 - lat) * D, theta = (lon + 180) * D;\n        const sp = Math.sin(phi);\n        const u = [-sp * Math.cos(theta), Math.cos(phi), sp * Math.sin(theta)];\n        if (hasPrev && Math.abs(lon - prevLon) <= 180) arc(prev, u, radius, out);\n        prevLon = lon; prev = u; hasPrev = true;\n      }\n    });\n  }\n  return new Float32Array(out);\n}\nasync function getJson(url) {\n  const r = await fetch(url);\n  if (!r.ok) throw new Error(\"HTTP \" + r.status);\n  return r.json();\n}\nself.onmessage = async (e) => {\n  const m = e.data;\n  if (m.preview) {\n    try {\n      const base = m.base;\n      const [countries, timezones, tzB] = await Promise.all([\n        held.countries || getJson(base + \"countries.json\"),\n        held.timezones || getJson(base + \"timezones.json\"),\n        held.tzb !== undefined ? held.tzb : getJson(base + \"tz-boundaries.json\").catch(() => null),\n      ]);\n      held.countries = countries; held.timezones = timezones; held.tzb = tzB;\n      const country = buildLines(countries, 1.006);\n      const zone = buildLines(tzB || timezones, 1.0045);\n      self.postMessage({ preview: true, country, zone }, [country.buffer, zone.buffer]);\n    } catch (err) {\n      self.postMessage({ preview: true, error: String(err) });\n    }\n    return;\n  }\n  const { id, url, take } = m;\n  if (take) { const data = held[\"id\" + id]; delete held[\"id\" + id]; self.postMessage({ id, data }); return; }\n  try {\n    const data = await getJson(url);\n    const name = url.split(\"/\").pop();\n    if (name === \"countries.json\") held.countries = data;\n    else if (name === \"timezones.json\") held.timezones = data;\n    else if (name === \"tz-boundaries.json\") held.tzb = data;\n    held[\"id\" + id] = data;\n    self.postMessage({ id, ready: true });\n  } catch (err) { self.postMessage({ id, error: String(err) }); }\n};\n";
+      jsonWorker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+      jsonWorker.onmessage = (e) => {
+        const p = jsonWorkerPending.get(e.data.id);
+        if (!p) return;
+        if (e.data.error) {
+          jsonWorkerPending.delete(e.data.id);
+          p.reject(new Error(e.data.error));
+          return;
+        }
+        if (e.data.ready) {
+          const take = () => jsonWorker && jsonWorker.postMessage({ id: e.data.id, take: true });
+          if (globeTakeAllowed || settingsOpen() || state.showGlobe) take();
+          else deferredGlobeTakes.push(take);
+          return;
+        }
+        jsonWorkerPending.delete(e.data.id);
+        p.resolve(e.data.data);
+      };
+      jsonWorker.onerror = () => {
+        for (const p of jsonWorkerPending.values()) p.reject(new Error("worker failed"));
+        jsonWorkerPending.clear();
+        jsonWorker = null;
+      };
+    }
+    const id = ++jsonWorkerSeq;
+    return new Promise((resolve, reject) => {
+      jsonWorkerPending.set(id, { resolve, reject });
+      jsonWorker.postMessage({ id, url: new URL(url, location.href).href });
+    }).catch(() => fetch(url).then((r) => r.json()));
+  } catch {
+    return fetch(url).then((r) => r.json());
+  }
+}
+let previewLinesPromise = null;
+function ensurePreviewLines() {
+  if (state.countriesGeo && state.timezonesGeo) return Promise.resolve({ fromGeo: true });
+  if (previewLinesPromise) return previewLinesPromise;
+  if (typeof Worker === "undefined") return ensureGlobeData().then(() => ({ fromGeo: true }));
+  previewLinesPromise = new Promise((resolve, reject) => {
+    try {
+      // Make sure the shared worker exists.
+      if (!jsonWorker) {
+        // Creating the worker through a tiny request keeps one worker for everything.
+        fetchJsonOffThread("data/meta.json").catch(() => {});
+      }
+      if (!jsonWorker) throw new Error("no worker");
+      const onMsg = (e) => {
+        if (!e.data || !e.data.preview) return;
+        jsonWorker.removeEventListener("message", onMsg);
+        if (e.data.error) reject(new Error(e.data.error));
+        else resolve({ country: e.data.country, zone: e.data.zone });
+      };
+      jsonWorker.addEventListener("message", onMsg);
+      jsonWorker.postMessage({ preview: true, base: new URL("data/", location.href).href });
+    } catch (err) {
+      reject(err);
+    }
+  }).catch(() => ensureGlobeData().then(() => ({ fromGeo: true })));
+  return previewLinesPromise;
+}
 function ensureGlobeData() {
   if (state.countriesGeo && state.timezonesGeo) return Promise.resolve();
   if (!globeDataPromise) {
     globeDataPromise = Promise.all([
-      fetch("data/meta.json").then((r) => r.json()),
-      fetch("data/countries.json").then((r) => r.json()),
-      fetch("data/timezones.json").then((r) => r.json()),
-      fetch("data/tz-boundaries.json").then((r) => r.json()).catch(() => null),
+      fetchJsonOffThread("data/meta.json"),
+      fetchJsonOffThread("data/countries.json"),
+      fetchJsonOffThread("data/timezones.json"),
+      fetchJsonOffThread("data/tz-boundaries.json").catch(() => null),
     ])
       .then(([meta, countries, timezones, tzBoundaries]) => {
         state.meta = meta;
