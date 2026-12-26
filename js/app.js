@@ -965,6 +965,7 @@ function updateListTimes() {
 }
 
 function renderList() {
+  if (reorder.lifted) return;
   const local = localCity();
   const ms = displayedMs();
   const liveParts = zonedParts(ms, local.tz);
@@ -1981,6 +1982,12 @@ function bindOverlapScrub() {
 
 function bindListInteractions() {
   $("city-list").addEventListener("click", (e) => {
+    if (reorder.blockClick) {
+      reorder.blockClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (state.sharing) {
       const row = e.target.closest(".row[data-id]");
       if (!row) return;
@@ -2023,37 +2030,383 @@ function bindListInteractions() {
     }
   });
 
-  let dragId = null;
-  $("city-list").addEventListener("pointerdown", (e) => {
-    const handle = e.target.closest("[data-handle]");
-    if (!handle) return;
-    if (state.openDeleteId) {
-      state.openDeleteId = null;
-      state.deleteAnimId = null;
+  bindReorder();
+}
+
+// ---------------------------------------------------------------------------
+// Lift-and-drag reordering of city rows.
+// Long-press (~380 ms, finger still) on a city bar in normal or Edit mode lifts
+// the row; in Edit mode the ≡ handle lifts it straight away. Current Local Time
+// (and the Fixed City row) always stays at the top and is never reordered.
+// ---------------------------------------------------------------------------
+const reorder = {
+  active: false,
+  lifted: false,
+  pointerId: null,
+  unit: null,
+  placeholder: null,
+  timer: 0,
+  startX: 0,
+  startY: 0,
+  x: 0,
+  y: 0,
+  grabDY: 0,
+  left: 0,
+  width: 0,
+  height: 0,
+  scrollRaf: 0,
+  settling: false,
+  movedAfterLift: false,
+  blockClick: false,
+  blockClickTimer: 0,
+};
+window.__wcReorderActive = () => reorder.lifted;
+
+function reorderUnitFor(target) {
+  const list = $("city-list");
+  if (!target || !list.contains(target)) return null;
+  const unit = state.editing ? target.closest(".row-shell") : target.closest(".row[data-id]");
+  if (!unit || unit.parentNode !== list) return null;
+  const id = Number(state.editing ? unit.dataset.shell : unit.dataset.id);
+  if (!id) return null; // Current Local Time / fixed city row
+  if (unit.classList.contains("local-shell") || unit.classList.contains("local")) return null;
+  return unit;
+}
+
+function reorderUnits() {
+  const list = $("city-list");
+  const sel = state.editing ? ":scope > .row-shell" : ":scope > .row[data-id]";
+  return [...list.querySelectorAll(sel)].filter((el) => el !== reorder.unit);
+}
+
+function reorderUnitId(el) {
+  return Number(state.editing ? el.dataset.shell : el.dataset.id);
+}
+
+function listPointY(clientY) {
+  const list = $("city-list");
+  const rect = list.getBoundingClientRect();
+  return clientY - rect.top - list.clientTop + list.scrollTop;
+}
+
+function positionLifted() {
+  const unit = reorder.unit;
+  if (!unit) return;
+  const top = listPointY(reorder.y) - reorder.grabDY;
+  unit.style.top = `${top.toFixed(1)}px`;
+}
+
+function liftRow() {
+  const unit = reorder.unit;
+  const list = $("city-list");
+  if (!unit || !unit.isConnected) {
+    resetReorder();
+    return;
+  }
+  if (state.openDeleteId) {
+    state.openDeleteId = null;
+    state.deleteAnimId = null;
+    list.querySelectorAll(".row-shell.delete-open").forEach((el) => el.classList.remove("delete-open", "animate"));
+  }
+  const rect = unit.getBoundingClientRect();
+  const listRect = list.getBoundingClientRect();
+  const placeholder = document.createElement("div");
+  placeholder.className = "row-placeholder";
+  placeholder.style.height = `${rect.height}px`;
+  placeholder.setAttribute("aria-hidden", "true");
+  list.insertBefore(placeholder, unit);
+  reorder.placeholder = placeholder;
+  reorder.left = rect.left - listRect.left - list.clientLeft + list.scrollLeft;
+  reorder.width = rect.width;
+  reorder.height = rect.height;
+  reorder.grabDY = listPointY(reorder.startY) - listPointY(rect.top);
+  unit.classList.add("row-lifted");
+  unit.style.left = `${reorder.left}px`;
+  unit.style.width = `${reorder.width}px`;
+  unit.style.height = `${reorder.height}px`;
+  positionLifted();
+  reorder.lifted = true;
+  reorder.movedAfterLift = false;
+  list.classList.add("reordering");
+  document.body.classList.add("wc-reordering");
+  try {
+    window.getSelection?.()?.removeAllRanges();
+  } catch {
+    /* ignore */
+  }
+  try {
+    navigator.vibrate?.(12);
+  } catch {
+    /* ignore */
+  }
+  startAutoScroll();
+}
+
+function flipSiblings(mutate) {
+  const sibs = reorderUnits();
+  const before = sibs.map((el) => el.getBoundingClientRect().top);
+  mutate();
+  sibs.forEach((el, i) => {
+    const dy = before[i] - el.getBoundingClientRect().top;
+    if (Math.abs(dy) < 0.5) return;
+    el.style.transition = "none";
+    el.style.transform = `translateY(${dy}px)`;
+  });
+  requestAnimationFrame(() => {
+    sibs.forEach((el) => {
+      if (!el.style.transform) return;
+      el.style.transition = "transform 0.2s ease";
+      el.style.transform = "";
+    });
+  });
+}
+
+function updatePlaceholder() {
+  const list = $("city-list");
+  const ph = reorder.placeholder;
+  if (!ph || !reorder.unit) return;
+  const center = listPointY(reorder.y) - reorder.grabDY + reorder.height / 2;
+  const units = reorderUnits().filter((el) => el !== ph);
+  let target = null; // insert placeholder before this element; null = end
+  for (const el of units) {
+    if (!reorderUnitId(el)) continue; // never above Current Local Time
+    const mid = el.offsetTop + el.offsetHeight / 2;
+    if (center < mid) {
+      target = el;
+      break;
     }
-    dragId = Number(handle.dataset.handle);
-    handle.setPointerCapture?.(e.pointerId);
+  }
+  const current = ph.nextElementSibling === reorder.unit ? reorder.unit.nextElementSibling : ph.nextElementSibling;
+  if (target === ph) return;
+  if (target ? current === target : ph === list.lastElementChild || (ph.nextElementSibling === reorder.unit && !reorder.unit.nextElementSibling)) return;
+  flipSiblings(() => {
+    if (target) list.insertBefore(ph, target);
+    else list.appendChild(ph);
   });
-  $("city-list").addEventListener("pointermove", (e) => {
-    if (!dragId) return;
-    const row = document.elementFromPoint(e.clientX, e.clientY)?.closest(".row[data-id]");
-    if (!row) return;
-    const targetId = Number(row.dataset.id);
-    if (!targetId || targetId === dragId || targetId === 0) return;
-    const from = state.cityIds.indexOf(dragId);
-    const to = state.cityIds.indexOf(targetId);
-    if (from < 0 || to < 0 || from === to) return;
-    const next = [...state.cityIds];
-    next.splice(from, 1);
-    next.splice(to, 0, dragId);
-    state.cityIds = next;
+}
+
+function startAutoScroll() {
+  const list = $("city-list");
+  const step = () => {
+    if (!reorder.lifted || reorder.settling) {
+      reorder.scrollRaf = 0;
+      return;
+    }
+    const rect = list.getBoundingClientRect();
+    const edge = 56;
+    let dy = 0;
+    if (!reorder.movedAfterLift) {
+      reorder.scrollRaf = requestAnimationFrame(step);
+      return;
+    }
+    const topLimit = rect.top + edge;
+    const bottomLimit = rect.bottom - edge;
+    if (reorder.y < topLimit) dy = -Math.ceil(((topLimit - reorder.y) / edge) * 11);
+    else if (reorder.y > bottomLimit) dy = Math.ceil(((reorder.y - bottomLimit) / edge) * 11);
+    if (dy) {
+      const prev = list.scrollTop;
+      list.scrollTop = Math.max(0, Math.min(list.scrollHeight - list.clientHeight, prev + dy));
+      if (list.scrollTop !== prev) {
+        positionLifted();
+        updatePlaceholder();
+      }
+    }
+    reorder.scrollRaf = requestAnimationFrame(step);
+  };
+  reorder.scrollRaf = requestAnimationFrame(step);
+}
+
+function clearSiblingStyles() {
+  $("city-list").querySelectorAll(".row, .row-shell").forEach((el) => {
+    if (el.style.transform || el.style.transition) {
+      el.style.transform = "";
+      el.style.transition = "";
+    }
+  });
+}
+
+function resetReorder() {
+  clearTimeout(reorder.timer);
+  if (reorder.scrollRaf) cancelAnimationFrame(reorder.scrollRaf);
+  reorder.scrollRaf = 0;
+  reorder.active = false;
+  reorder.lifted = false;
+  reorder.settling = false;
+  reorder.pointerId = null;
+  reorder.unit = null;
+  reorder.placeholder = null;
+  reorder.timer = 0;
+  const list = $("city-list");
+  list.classList.remove("reordering");
+  document.body.classList.remove("wc-reordering");
+}
+
+function finishReorder() {
+  const unit = reorder.unit;
+  const ph = reorder.placeholder;
+  const list = $("city-list");
+  if (!reorder.lifted || !unit || !ph) {
+    resetReorder();
+    return;
+  }
+  reorder.settling = true;
+  if (reorder.scrollRaf) cancelAnimationFrame(reorder.scrollRaf);
+  reorder.scrollRaf = 0;
+  // Read the new order from the placeholder position.
+  const order = [];
+  for (const el of list.children) {
+    if (el === unit) continue;
+    if (el === ph) {
+      order.push(reorderUnitId(unit));
+      continue;
+    }
+    const isUnit = state.editing ? el.classList.contains("row-shell") : el.classList.contains("row");
+    if (!isUnit) continue;
+    const id = reorderUnitId(el);
+    if (id) order.push(id);
+  }
+  const settle = () => {
+    ph.remove();
+    unit.classList.remove("row-lifted", "row-settling");
+    unit.style.left = "";
+    unit.style.top = "";
+    unit.style.width = "";
+    unit.style.height = "";
+    clearSiblingStyles();
+    const known = new Set(state.cityIds);
+    const clean = order.filter((id, i) => known.has(id) && order.indexOf(id) === i);
+    for (const id of state.cityIds) if (!clean.includes(id)) clean.push(id);
+    const changed = clean.join(",") !== state.cityIds.join(",");
+    if (changed) state.cityIds = clean;
+    resetReorder();
+    if (changed) save();
     renderList();
+  };
+  const targetTop = ph.offsetTop;
+  unit.classList.add("row-settling");
+  unit.style.top = `${targetTop}px`;
+  let done = false;
+  const onEnd = (e) => {
+    if (e && e.target !== unit) return;
+    if (done) return;
+    done = true;
+    unit.removeEventListener("transitionend", onEnd);
+    settle();
+  };
+  unit.addEventListener("transitionend", onEnd);
+  setTimeout(onEnd, 260);
+}
+
+function blockNextClick() {
+  reorder.blockClick = true;
+  clearTimeout(reorder.blockClickTimer);
+  reorder.blockClickTimer = setTimeout(() => {
+    reorder.blockClick = false;
+  }, 700);
+}
+
+function bindReorder() {
+  const list = $("city-list");
+
+  list.addEventListener("pointerdown", (e) => {
+    reorder.blockClick = false;
+    if (reorder.active || reorder.settling) return;
+    if (state.sharing) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.target.closest("[data-del], [data-confirm-del], .row-delete-btn")) return;
+    const unit = reorderUnitFor(e.target);
+    if (!unit) return;
+    reorder.active = true;
+    reorder.lifted = false;
+    reorder.pointerId = e.pointerId;
+    reorder.unit = unit;
+    reorder.startX = reorder.x = e.clientX;
+    reorder.startY = reorder.y = e.clientY;
+    const onHandle = state.editing && !!e.target.closest("[data-handle]");
+    if (onHandle) {
+      liftRow();
+      try {
+        list.setPointerCapture?.(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      e.preventDefault();
+      return;
+    }
+    clearTimeout(reorder.timer);
+    reorder.timer = setTimeout(() => {
+      reorder.timer = 0;
+      if (!reorder.active || reorder.lifted) return;
+      liftRow();
+      try {
+        list.setPointerCapture?.(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+    }, 380);
   });
-  $("city-list").addEventListener("pointerup", () => {
-    if (!dragId) return;
-    dragId = null;
-    save();
+
+  const onMove = (e) => {
+    if (!reorder.active || e.pointerId !== reorder.pointerId) return;
+    reorder.x = e.clientX;
+    reorder.y = e.clientY;
+    if (!reorder.lifted) {
+      if (Math.hypot(e.clientX - reorder.startX, e.clientY - reorder.startY) > 9) {
+        // Finger moved before the long press: this is a scroll or swipe.
+        clearTimeout(reorder.timer);
+        resetReorder();
+      }
+      return;
+    }
+    if (reorder.settling) return;
+    // Holding still near an edge must not scroll; auto-scroll starts once the finger moves.
+    if (Math.hypot(e.clientX - reorder.startX, e.clientY - reorder.startY) > 6) reorder.movedAfterLift = true;
+    positionLifted();
+    updatePlaceholder();
+  };
+  list.addEventListener("pointermove", onMove);
+  window.addEventListener("pointermove", (e) => {
+    if (e.target !== list && !list.contains(e.target)) onMove(e);
   });
+
+  const onEnd = (e) => {
+    if (!reorder.active || (e && e.pointerId !== reorder.pointerId)) return;
+    clearTimeout(reorder.timer);
+    if (reorder.lifted) {
+      blockNextClick();
+      if (!reorder.settling) finishReorder();
+    } else {
+      resetReorder();
+    }
+  };
+  list.addEventListener("pointerup", onEnd);
+  window.addEventListener("pointerup", onEnd);
+  const onCancel = (e) => {
+    if (!reorder.active || (e && e.pointerId !== reorder.pointerId)) return;
+    clearTimeout(reorder.timer);
+    if (reorder.lifted) {
+      blockNextClick();
+      if (!reorder.settling) finishReorder();
+    } else {
+      resetReorder();
+    }
+  };
+  list.addEventListener("pointercancel", onCancel);
+  window.addEventListener("pointercancel", onCancel);
+
+  // Once a row is lifted, stop iOS from scrolling the list under the finger.
+  const preventScroll = (e) => {
+    if (reorder.lifted && e.cancelable) e.preventDefault();
+  };
+  document.addEventListener("touchmove", preventScroll, { passive: false });
+  list.addEventListener("touchmove", preventScroll, { passive: false });
+
+  // No text selection or iOS callout menu on the city bars.
+  list.addEventListener("selectstart", (e) => e.preventDefault());
+  list.addEventListener("contextmenu", (e) => {
+    if (e.target.closest(".row, .row-shell")) e.preventDefault();
+  });
+  list.addEventListener("dragstart", (e) => e.preventDefault());
 }
 
 function bindPagerSwipe() {
@@ -2070,6 +2423,10 @@ function bindPagerSwipe() {
   }, { passive: true });
   $("pager").addEventListener("touchend", (e) => {
     if (x0 == null) return;
+    if (reorder.lifted || reorder.blockClick) {
+      x0 = null;
+      return;
+    }
     const dx = e.changedTouches[0].clientX - x0;
     const dy = e.changedTouches[0].clientY - y0;
     const dt = Math.max(1, performance.now() - t0);
